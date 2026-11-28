@@ -3,6 +3,10 @@ services:
     build: .
     container_name: tsps
     restart: unless-stopped
+    environment:
+      # Accounts (comma-separated) that get developer rights on login. Set it in a .env file
+      # next to this file, e.g. DEV_USERNAME=mike
+      DEV_USERNAME: ${DEV_USERNAME:-}
     ports:
       - "3000:3000"     # browser client: http://<server-ip>:3000
       - "49598:49598"   # game websocket
