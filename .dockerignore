@@ -9,3 +9,5 @@ server/caches
 server/logs
 server/data/saves/*.json
 *.log
+server/data/definitions/world.local.json
+server/data/definitions/world-admin.token

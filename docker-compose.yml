@@ -7,15 +7,23 @@ services:
       # Accounts (comma-separated) that get developer rights on login. Set it in a .env file
       # next to this file, e.g. DEV_USERNAME=mike
       DEV_USERNAME: ${DEV_USERNAME:-}
+      # World config page (XP rate, plugins, ...): http://<server-ip>:49600/?token=<token>
+      # Set WORLD_ADMIN_TOKEN in .env, at least 24 characters of A-Z a-z 0-9 _ -
+      # (e.g. from: openssl rand -hex 16). Without it the page only answers inside the container.
+      WORLD_ADMIN_TOKEN: ${WORLD_ADMIN_TOKEN:-}
+      WORLD_ADMIN_BIND: ${WORLD_ADMIN_BIND:-0.0.0.0}
     ports:
       - "3000:3000"     # browser client: http://<server-ip>:3000
       - "49598:49598"   # game websocket
+      - "49600:49600"   # world config page
     volumes:
       - caches:/app/server/caches       # OSRS cache, downloaded on first start (~450 MB)
       - saves:/app/server/data/saves    # accounts and characters
       - logs:/app/server/logs
+      - config:/app/config              # world.local.json saved by the world config page
 
 volumes:
   caches:
   saves:
   logs:
+  config:

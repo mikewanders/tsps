@@ -30,6 +30,12 @@ RUN yarn --cwd server build \
  && yarn --cwd client build \
  && node client/scripts/serve-build.mjs --precompress
 
-ENV NODE_ENV=production
-EXPOSE 49598 3000
+# WorldAdmin (world config page) on 49600: TSPS_SUPERVISED=1 makes its Apply exit with 75 so
+# Docker's restart policy brings the server back with the new settings.
+ENV NODE_ENV=production \
+    TSPS_SUPERVISED=1 \
+    WORLD_ADMIN_PORT=49600
+COPY --chmod=755 docker/entrypoint.sh /usr/local/bin/tsps-entrypoint
+EXPOSE 49598 3000 49600
+ENTRYPOINT ["tsps-entrypoint"]
 CMD ["yarn", "start:prod"]
