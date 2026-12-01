@@ -1,3 +1,7 @@
+import { ObjStackability } from "../rs/config/objtype/ObjStackability";
+import { GearTextureLoader } from "../custom/items/GearTextureLoader";
+import { subscribePluginMessages } from '../network/serverConnection/domain/pluginMessages';
+import { receiveActorVisual } from '../render/gfx/ActorVisuals';
 import { AGILITY_HELPER_HIGHLIGHT_OBSTACLES_ENABLED, HELPER_AGILITY_HIGHLIGHTED_COURSE } from "@runelite/api/gameval/VarbitID";
 import { retainedInventory, stopInventoryTransmit } from "./sync/InventoryStopTransmit";
 import { openClientUrl } from "../common/openUrl";
@@ -11,6 +15,7 @@ import { vec3 } from "gl-matrix";
 import { closeOpenModal, hasOpenModal } from "./widgets/input/widgetKeyboardInput";
 import { getNpcMenuActions } from "./menu/WorldMenuBuilder";
 import { handleCommandShortcut } from "./chat/commandShortcuts";
+import { handleChatIconsPluginMessage, redrawChatInputLine } from "./chat/liveChatIcons";
 
 import { directionToDelta } from "../common/Direction";
 import { ChatMessageType } from "../common/chat/ChatMessageType";
@@ -207,14 +212,16 @@ import type { SeqSoundEffect, SeqType } from "../rs/config/seqtype/SeqType";
 import { SeqTypeLoader } from "../rs/config/seqtype/SeqTypeLoader";
 import { SpotAnimTypeLoader } from "../rs/config/spotanimtype/SpotAnimTypeLoader";
 import { VarManager } from "../rs/config/vartype/VarManager";
-import { chatHistory } from "../rs/cs2/ChatHistory";
+import { chatHistory, isOverheadChatFiltered } from "../rs/cs2/ChatHistory";
 import { addExaminePriceLine, EXAMINE_PRICE_ALCH_VARBIT, EXAMINE_PRICE_GE_VARBIT } from "./examinePrice";
 import { alchemyValues, guidePrice, itemPricesPending } from "../network/serverConnection/domain/itemPrices";
 import { FriendLoginUpdates, friendLoginNoticesShown } from "./chat/FriendLoginUpdates";
 import { Cs2Vm, ScriptArgMagic, type ScriptEvent, createScriptEvent } from "../rs/cs2/Cs2Vm";
+import { orderSocialSnapshot } from "../rs/cs2/SocialSort";
 import { setSpawnSearch } from "../rs/cs2/spawnSearch";
 import { Opcodes as Cs2Opcodes } from "../rs/cs2/Opcodes";
 import { BitmapFont } from "../rs/font/BitmapFont";
+import { breakTextLines } from "../rs/font/breakTextLines";
 import { resolveTextTemplates } from "../rs/font/textTemplates";
 import { encodeInteractionIndex } from "../rs/interaction/InteractionIndex";
 import { Inventory, InventorySlotInput } from "../rs/inventory/Inventory";
@@ -253,7 +260,10 @@ import { isDropTarget, isWidgetUseTarget } from "../widgets/WidgetFlags";
 import { markWidgetInteractionDirty } from "../widgets/WidgetInteraction";
 import { WidgetManager } from "../widgets/WidgetManager";
 import { WidgetSessionManager } from "../widgets/WidgetSessionManager";
-import { runWidgetJsOp } from "../widgets/custom/dynamicWidgets";
+import { runWidgetJsOp, setAction } from "../widgets/custom/dynamicWidgets";
+import { LOGOUT_GROUP, LOGOUT_TAB, WORLDSWITCHER_GROUP, WorldSwitcher } from "./worldswitcher/WorldSwitcher";
+import { isCurrentServer } from "./worldswitcher/worldList";
+import { readLocalStorageItem, writeLocalStorageItem } from "../common/utils/localStorage";
 import { cleanupInterfaceClickTargets, cleanupWidgetClickTarget } from "../widgets/gl/widgets-gl";
 import { layoutWidgets } from "../widgets/layout/WidgetLayout";
 import { sanitizeText } from "../widgets/menu/utils";
@@ -377,6 +387,7 @@ import { NotificationDisplay } from "./widgets/NotificationDisplay";
 import { PlayerDesignController } from "./widgets/PlayerDesignController";
 import { SpellSelectionController } from "./widgets/SpellSelectionController";
 import { applyWildernessHudLayout } from "./widgets/WildernessHud";
+import { fitAllSettingsBesideSidePanel } from "./widgets/MobileHudLayout";
 import {
     type SelectedSpellInfo,
     type SpellSelectionState,
@@ -388,7 +399,7 @@ import { WidgetTransmitProcessor } from "./widgets/WidgetTransmitProcessor";
 import { CustomInterfaceRuntime } from "../widgets/custom/CustomInterfaceRuntime";
 import { PendingInterfaceUpdates } from "../widgets/custom/PendingInterfaceUpdates";
 import { HeldWidgetProperties } from "../widgets/HeldWidgetProperties";
-import { setCustomInterface } from "../common/gamemode/GamemodeContentStore";
+import { getCustomInterface, setCustomInterface } from "../common/gamemode/GamemodeContentStore";
 import {
     fetchInterfaceDefinition,
     fetchContent,
@@ -424,7 +435,7 @@ const ESC_POPUP_DISMISS_SCRIPT = 1205;
 const FLOATER_CHILD = 18;
 /** Server-set widget properties held while their cache interface is not loaded. */
 const HELD_WIDGET_ACTIONS: ReadonlySet<string> = new Set([
-    "set_text", "set_hidden", "set_model", "set_angle", "set_colour", "set_position", "set_item",
+    "set_text", "set_actions", "set_hidden", "set_model", "set_angle", "set_colour", "set_position", "set_item",
     "set_npc_head", "set_animation", "set_player_head", "set_rotate_speed",
 ]);
 const DEFAULT_ROOT_INTERFACE = 161;
@@ -495,10 +506,21 @@ const CHATBOX_INPUT_UIDS: ReadonlySet<number> = new Set([(162 << 16) | 39, (162 
 const ACCOUNT_TYPE_VARBIT = 1777;
 const ACCOUNT_TYPE_ICON_ENUM = 1894;
 
-/** logout:world_switcher (182:3). */
-const LOGOUT_WORLD_SWITCHER_UID = (182 << 16) | 3;
-/** The logout tab's stone (stone10) in the modern, classic and fixed layouts (rsprox captures). */
-const LOGOUT_STONE_UIDS = new Set([(161 << 16) | 46, (164 << 16) | 34, (548 << 16) | 51]);
+/** toplevel_osrs_stretch's pane for the logout tab (161:86), where the World Switcher opens. */
+const LOGOUT_TAB_PANE_UID = (161 << 16) | 86;
+/** chatbox:chatmodal (162:568), where a dialogue mounts, and the options dialogue (chatmenu, 219). */
+const CHATBOX_MODAL_UID = (162 << 16) | 568;
+const CHATMENU_GROUP = 219;
+const CHATMENU_OPTIONS_UID = (CHATMENU_GROUP << 16) | 1;
+/** chatmodal_unclamp: the chatbox modal takes the size of the dialogue in it. */
+const VARBIT_CHATMODAL_UNCLAMP = 10670;
+/** What the server runs to show an options dialogue: reset the chatbox's background, then fill the options. */
+const SCRIPT_CHATBOX_RESET_BACKGROUND = 2379;
+const SCRIPT_CHATMENU_OPTIONS = 58;
+/** The varp the World Switcher's scripts watch (its sort column and favourites). */
+const VARP_WORLDSWITCHER = 477;
+/** The varp of "World Switcher confirmation" (varbit 4100 is its bit 26), as the world keeps it. */
+const VARP_WORLDSWITCHER_CONFIRMATION = 3075;
 
 const PLAYER_MADE_FIRES = new Set([
     FIRE,
@@ -673,6 +695,12 @@ export class OsrsClient {
     loginState: LoginState = new LoginState();
     /** Login screen renderer */
     loginRenderer: LoginRenderer = new LoginRenderer();
+    /** The World Switcher in the side panel (game/worldswitcher). */
+    readonly worldSwitcher: WorldSwitcher = this.createWorldSwitcher();
+    /** The logout tab as the server mounted it, kept while the World Switcher is in its pane. */
+    private logoutTabMount: any;
+    /** The answer to the question the client itself is asking in the chatbox, while it asks. */
+    private chatboxQuestion: ((option: number) => void) | undefined;
 
     mapFileIndex!: MapFileIndex;
 
@@ -685,6 +713,7 @@ export class OsrsClient {
 
     // Browser scenery budget in tiles; HD supports up to 160, standard rendering 90.
     renderDistance: number = DEFAULT_RENDER_DISTANCE;
+    editorRenderDistance?: number;
     // Map square radius around player to keep loaded (0 = 1 map, 1 = 3x3 grid, 2 = 5x5 grid)
     mapRadius: number = DEFAULT_MAP_RADIUS;
     // OSRS top-level map loader expanded loading level (0..5), 8-tile steps.
@@ -1211,11 +1240,22 @@ export class OsrsClient {
         if (this.pruneBurningLogMeshes()) this.refreshGroundItemMeshes();
     }
 
+    private editorGroundItemPreview: ClientGroundItemStack[] = [];
+
+    setEditorGroundItemPreview(stacks: ClientGroundItemStack[]): void {
+        this.editorGroundItemPreview = stacks;
+        this.refreshGroundItemMeshes();
+    }
+
     /** Mesh input only. Menus, labels and plugins continue to read the ground item store. */
     getGroundItemMeshStacks(): ClientGroundItemStack[] {
         this.pruneBurningLogMeshes();
         const stacks = this.groundItems.getAllStacks();
         for (const { stack } of this.burningLogMeshes.values()) stacks.push(stack);
+        for (const preview of this.editorGroundItemPreview) {
+            if (!this.groundItems.getStacksAt(preview.tile.x, preview.tile.y, preview.tile.level)
+                .some((stack) => stack.itemId === preview.itemId)) stacks.push(preview);
+        }
         return stacks;
     }
 
@@ -1489,7 +1529,8 @@ export class OsrsClient {
         }
     }
 
-    private resolveNpcExamineTypeId(serverId: number): number | undefined {
+    /** Visible cache type for an NPC examine, including transforms and custom type aliases. */
+    resolveNpcExamineTypeId(serverId: number): number | undefined {
         const normalizedServerId = serverId | 0;
         if (normalizedServerId < 0) {
             return undefined;
@@ -1630,13 +1671,18 @@ export class OsrsClient {
         return isCloseOnOutsideClickModalTarget(standardTargetUid, type);
     }
 
-    /** True while a main or side modal is open, so a world click should close it. */
+    /** Whether a click outside a modal should send the global IF_CLOSE. */
     public hasCloseOnOutsideClickModal(): boolean {
         if (!this.widgetManager) return false;
+        let close = false;
         for (const parent of this.widgetManager.interfaceParents.values()) {
-            if (parent.closeOnOutsideClick) return true;
+            if (!parent.closeOnOutsideClick) continue;
+            // The server's world-action path closes transient modals alongside a persistent panel.
+            const definition = getCustomInterface(parent.group);
+            if (definition?.lifecycle?.persistOnWorldInteraction === true) return false;
+            close = true;
         }
-        return false;
+        return close;
     }
 
     /**
@@ -1648,6 +1694,8 @@ export class OsrsClient {
             return;
         }
         const standardTargetUid = Number(payload.targetUid) | 0;
+        // Whatever mounts in the chatbox takes the place of a question the client is asking.
+        if (standardTargetUid === CHATBOX_MODAL_UID) this.forgetChatboxQuestion();
         // Keep the server address even when this layout has no corresponding pane.
         this.serverSubInterfaces.set(standardTargetUid, { payload: { ...payload } });
         const targetUid = this.mapGameframeTargetUid(standardTargetUid);
@@ -1720,7 +1768,11 @@ export class OsrsClient {
     private initCustomInterfaces(): void {
         this.customInterfaces = new CustomInterfaceRuntime({
             widgetManager: this.widgetManager,
+            getPointer: () => this.menuOpen || this.inputManager.mouseX < 0 || this.inputManager.mouseY < 0
+                ? undefined : { x: this.inputManager.mouseX, y: this.inputManager.mouseY },
             getCacheSystem: () => this.cacheSystem,
+            examineItem: (itemId) => { this.examineWidgetItem({ itemId, itemQuantity: 1 }); },
+            showInfo: (text) => this.addGameMessage(text),
             runWidgetScopedClientScript: (widgetUid, scriptId, args, phase) =>
                 this.runWidgetScopedClientScript(widgetUid, scriptId, args, phase),
             fetchContent,
@@ -1772,6 +1824,9 @@ export class OsrsClient {
             getCustomInterfaces: () => this.customInterfaces,
             getPlayerDesign: () => this.playerDesign,
             getObjTypeLoader: () => this.objTypeLoader,
+            getLeftClickOpensMenu: () => this.settings.leftClickOpensMenu,
+            openWidgetMenuAt: (canvasX, canvasY) =>
+                (this.renderer?.canvas as any)?.__inputBridge?.openMenuAt?.(canvasX, canvasY),
             getInventory: () => this.inventory,
             getMinimapZoomEnabled: () => this.minimapZoomEnabled,
             getMenuOpen: () => this.menuOpen,
@@ -1783,7 +1838,10 @@ export class OsrsClient {
             executeScriptListener: (widget, listener, eventContext) =>
                 this.executeScriptListener(widget, listener, eventContext),
             handleWidgetAction: (event) => this.handleWidgetAction(event),
-            handlePluginWidgetAction: (event) => this.clientPlugins.handleWidgetAction(event),
+            // A left click runs a button's own script before anything else is asked, and the
+            // World Switcher's buttons are answered in place of theirs (WorldSwitcher.ts).
+            handlePluginWidgetAction: (event) =>
+                this.clientPlugins.handleWidgetAction(event) || this.worldSwitcher?.handleSwitcherAction(event) === true,
             handleTradeWidgetAction: (widget, event, groupId, childId) =>
                 this.handleTradeWidgetAction(widget, event, groupId, childId),
             handleInventorySlotMove: (from, to) => this.handleInventorySlotMove(from, to),
@@ -1978,6 +2036,7 @@ export class OsrsClient {
             requestLogout: () => {
                 self.performLogout();
             },
+            worldList: self.worldSwitcher?.worldList,
             sendIfClose: () => {
                 const pkt = createPacket(ClientPacketId.IF_CLOSE);
                 queuePacket(pkt);
@@ -2136,40 +2195,14 @@ export class OsrsClient {
                     }
                 }
                 const font = this.fontCache.get(fontId);
-                const measure = (s: string) =>
-                    this.chatTextMetrics.measureTextWidthOsrsMarkup(s, font);
-
-                // Handle <br> tags and newlines first
-                const normalized = resolveTextTemplates(text).replace(/<br\s*\/?>/gi, "\n");
-                const paragraphs = normalized.split(/\n/);
-                const lines: string[] = [];
-
-                const effectiveWidth = maxWidth;
-
-                for (const para of paragraphs) {
-                    if (!para.trim()) {
-                        lines.push("");
-                        continue;
-                    }
-                    const words = para.split(/\s+/);
-                    let currentLine = "";
-
-                    for (const word of words) {
-                        if (!word) continue;
-                        const testLine = currentLine ? `${currentLine} ${word}` : word;
-                        if (measure(testLine) <= effectiveWidth || !currentLine) {
-                            currentLine = testLine;
-                        } else {
-                            lines.push(currentLine);
-                            currentLine = word;
-                        }
-                    }
-                    if (currentLine) {
-                        lines.push(currentLine);
-                    }
-                }
-
-                return lines.length > 0 ? lines : [""];
+                // OSRS's own line breaking (see breakTextLines). A newline character never
+                // occurs in the game's text; ours may carry one, and it reads as <br>.
+                return breakTextLines(resolveTextTemplates(text).replace(/\n/g, "<br>"), maxWidth, {
+                    advance: (ch) => (font ? font.advances[ch] || font.widths[ch] || 0 : 6),
+                    kerning: (prev, ch) => font?.kerning?.[(prev << 8) + ch] || 0,
+                    iconWidth: (id) =>
+                        id >= 0 ? this.chatTextMetrics.measureTextWidthOsrsMarkup(`<img=${id}>`, font) : undefined,
+                });
             },
             // Local player name - accessed dynamically as it arrives via handshake after cs2Vm creation
             get localPlayerName() {
@@ -2471,6 +2504,11 @@ export class OsrsClient {
             // Callback for cc_resume_pausebutton / if_resume_pausebutton
             // Sends RESUME_PAUSEBUTTON packet to server for dialog continuation
             sendResumePauseButton: (widgetUid: number, childIndex: number) => {
+                // The client's own question (the World Switcher's) is answered here.
+                if (self.chatboxQuestion && (widgetUid | 0) === CHATMENU_OPTIONS_UID) {
+                    self.chatboxQuestion(childIndex - 1);
+                    return;
+                }
                 let w = self.widgetManager?.getWidgetByUid(widgetUid);
                 if (
                     w &&
@@ -2800,6 +2838,9 @@ export class OsrsClient {
                 } catch {}
             },
             overheadChatText: (serverId, text) => {
+                const isLocal = (serverId | 0) === (this.controlledPlayerServerId | 0);
+                // No text means nothing is drawn over the player.
+                if (isOverheadChatFiltered(this.cs2Vm?.messageFilter, text, isLocal)) return "";
                 const ecsIndex = this.playerEcs.getIndexForServerId(serverId | 0);
                 const name = ecsIndex === undefined ? "" : (this.playerEcs.getName(ecsIndex) ?? "");
                 return this.clientPlugins.overheadChatText(name, text);
@@ -3044,6 +3085,7 @@ export class OsrsClient {
                 this.widgetManager?.triggerOnDialogAbort();
             } else if (payload?.action === "close_sub") {
                 const standardTargetUid = Number(payload.targetUid) | 0;
+                if (standardTargetUid === CHATBOX_MODAL_UID) this.forgetChatboxQuestion();
                 this.cancelPendingInterfaceOpen(standardTargetUid);
                 this.serverSubInterfaces.delete(standardTargetUid);
                 const targetUid = this.mapGameframeTargetUid(standardTargetUid);
@@ -3082,9 +3124,17 @@ export class OsrsClient {
                         this.widgetManager.invalidateWidgetRender(w);
                     }
                 }
+            } else if (payload?.action === "set_actions") {
+                const w = this.widgetManager?.getWidgetByUid(Number(payload.uid) | 0);
+                if (w && Array.isArray(payload.actions)) {
+                    w.actions = payload.actions.slice(0, 32).map((action: unknown) => String(action ?? ""));
+                    markWidgetInteractionDirty(w);
+                    this.widgetManager.invalidateWidgetRender(w);
+                }
             } else if (payload?.action === "set_hidden") {
                 const uid = Number(payload.uid) | 0;
                 const hidden = !!payload.hidden;
+                if (this.customInterfaces.handleSetHidden?.(uid, hidden)) return;
                 const w = this.widgetManager?.getWidgetByUid(uid);
                 if (w && this.widgetManager && (w.hidden !== hidden || w.isHidden !== hidden)) {
                     w.isHidden = hidden;
@@ -3423,6 +3473,24 @@ export class OsrsClient {
         });
         // Subscribe to server-side GFX (spot) messages and forward to renderer
         try {
+            const unsubVisual=subscribePluginMessages(message => {
+                if (
+                    handleChatIconsPluginMessage(message, {
+                        getLocalChatIcons: () => this.localChatNameIcons,
+                        setLocalChatIcons: (icons) => {
+                            this.localChatNameIcons = icons;
+                        },
+                        markChatTransmit,
+                        widgetManager: this.widgetManager,
+                        executeScriptListener: (widget, listener) =>
+                            this.executeScriptListener(widget as any, listener),
+                    })
+                ) {
+                    return;
+                }
+                const renderer=this.renderer as any;
+                receiveActorVisual(message,renderer?.gfxManager??renderer?.actors?.getActorGfxManager?.());
+            });
             const unsubSpot = subscribeSpot((payload: SpotAnimationPayload) => {
                 try {
                     // spot animation delay is in client cycles (Client.cycle units).
@@ -3466,7 +3534,7 @@ export class OsrsClient {
                     }
                 } catch {}
             });
-            this.unsubscribeSpot = unsubSpot;
+            this.unsubscribeSpot = () => { unsubSpot(); unsubVisual(); };
         } catch {}
         // Subscribe to server-side sound messages and play them
         try {
@@ -3613,10 +3681,15 @@ export class OsrsClient {
             this.unsubscribeFriendsChat = subscribeFriendsChat((snapshot) => {
                 this.friendLoginUpdates.update(snapshot.friends);
                 const channel = snapshot.channel;
-                this.cs2Vm.context.friendList = snapshot.friends.map((friend) => ({ ...friend }));
-                this.cs2Vm.context.ignoreList = snapshot.ignores.map((ignored) => ({ ...ignored }));
-                this.cs2Vm.context.clanMembers =
-                    channel?.members.map((member) => ({ ...member })) ?? [];
+                // The lists arrive in server order; keep the order the sort scripts asked for.
+                const ordered = orderSocialSnapshot(
+                    snapshot.friends.map((friend) => ({ ...friend })),
+                    snapshot.ignores.map((ignored) => ({ ...ignored })),
+                    channel ? channel.members.map((member) => ({ ...member })) : null,
+                );
+                this.cs2Vm.context.friendList = ordered.friends;
+                this.cs2Vm.context.ignoreList = ordered.ignores;
+                this.cs2Vm.context.clanMembers = ordered.members;
                 this.cs2Vm.context.clanName = channel?.name ?? "";
                 this.cs2Vm.context.clanOwner = channel?.owner ?? "";
                 this.cs2Vm.context.clanRank = channel?.localRank ?? 0;
@@ -3926,13 +3999,23 @@ export class OsrsClient {
                             // Set varbit 8119 (has_displayname_transmitter) to 1 so chat scripts know we have a name
                             this.varManager.setVarbit(8119, 1);
                         }
-                        this.localChatNameIcons = Array.isArray(chatIcons)
+                        const nextChatIcons = Array.isArray(chatIcons)
                             ? chatIcons
                                   .map((icon) => Number(icon))
                                   .filter((icon) => Number.isFinite(icon) && icon >= 0)
                                   .map((icon) => icon | 0)
                             : [];
-                        this.localChatNamePrefix = typeof chatPrefix === "string" ? chatPrefix : "";
+                        const nextChatPrefix = typeof chatPrefix === "string" ? chatPrefix : "";
+                        const chatIdentityChanged =
+                            nextChatPrefix !== this.localChatNamePrefix ||
+                            nextChatIcons.length !== this.localChatNameIcons.length ||
+                            nextChatIcons.some((icon, idx) => icon !== this.localChatNameIcons[idx]);
+                        this.localChatNameIcons = nextChatIcons;
+                        this.localChatNamePrefix = nextChatPrefix;
+                        if (chatIdentityChanged) {
+                            markChatTransmit();
+                            redrawChatInputLine(this);
+                        }
                         this.localPlayerIsAdmin =
                             typeof isAdmin === "boolean"
                                 ? isAdmin
@@ -4337,6 +4420,8 @@ export class OsrsClient {
         // Send MOVE_GAMECLICK via binary packet writer.
         // Server computes path; packet contains world coords + ctrl modifier (run invert).
         if (isServerConnected()) {
+            // Walking off leaves a question the client asked (the World Switcher's), as it does a dialogue.
+            this.worldSwitcher?.dismissQuestion();
             const node = createPacket(ClientPacketId.MOVE_GAMECLICK);
             node.packetBuffer.writeShortAddLE(worldY);
             node.packetBuffer.writeByteNeg(ctrlShiftHeld ? 2 : ctrlHeld ? 1 : 0);
@@ -4408,14 +4493,10 @@ export class OsrsClient {
     private handleNativeWidgetAction(event: Parameters<WidgetActionRouter["handleWidgetAction"]>[0]): void {
         if (runWidgetJsOp(event)) return;
         if (this.clientPlugins.handleWidgetAction(event)) return;
-        const uid = event.widget?.uid | 0;
         // The logout tab's "World Switcher" button, and the same option on the logout tab's
-        // stone (stone10 of each layout), open the server list.
-        const worldSwitcherOption = (event.option ?? "").replace(/<[^>]*>/g, "").trim() === "World Switcher";
-        if (uid === LOGOUT_WORLD_SWITCHER_UID || (worldSwitcherOption && LOGOUT_STONE_UIDS.has(uid))) {
-            this.processLoginAction({ type: "open_server_list" });
-            return;
-        }
+        // stone (stone10 of each layout), open the World Switcher in the side panel; what is
+        // pressed in it is the client's to answer (game/worldswitcher/WorldSwitcher.ts).
+        if (this.worldSwitcher?.handleAction(event)) return;
         this.widgetActionRouter.handleWidgetAction(event);
     }
 
@@ -4463,25 +4544,128 @@ export class OsrsClient {
      */
     private switchToServer(index: number, confirmed: boolean): void {
         const server = this.loginRenderer.serverList[index];
-        const transport = server?.transport ?? "websocket";
-        const isCurrent =
-            transport === this.loginState.serverTransport &&
-            (transport === "webrtc"
-                ? server?.worldId === this.loginState.serverWorldId &&
-                  server?.signalUrl === this.loginState.serverSignalUrl
-                : server?.address === this.loginState.serverAddress &&
-                  server?.secure === this.loginState.serverSecure);
-        if (isCurrent) {
+        if (!server || isCurrentServer(server, this.loginState)) {
             this.processLoginAction({ type: "close_server_list" });
             return;
         }
         if (!confirmed && this.varManager?.getVarbit(VARBIT_WORLDSWITCHER_DISABLE_CONFIRMATION) !== 1) {
-            this.loginState.serverSwitchConfirm = server ?? null;
+            this.worldSwitcher.confirm(server);
             return;
         }
 
         this.loginState.serverListOpen = false;
         this.performLogout(() => this.processLoginAction({ type: "select_server", index }));
+    }
+
+    /** What the World Switcher needs of the game (game/worldswitcher/WorldSwitcher.ts). */
+    private createWorldSwitcher(): WorldSwitcher {
+        return new WorldSwitcher({
+            servers: () => this.loginRenderer.serverList,
+            current: () => this.loginState,
+            listLoaded: () => this.loginRenderer.serverListFetched && this.loginRenderer.probed,
+            refreshList: () => this.loginRenderer.fetchServerList().then(() => this.loginRenderer.refreshServerList()),
+            mountedGroup: () => {
+                const pane = this.widgetManager ? this.mapGameframeTargetUid(LOGOUT_TAB_PANE_UID) : -1;
+                return pane < 0 ? undefined : this.widgetManager.getSubInterface(pane)?.group ?? -1;
+            },
+            // Mounted as the server's own interfaces are, so a change of layout carries it over.
+            mountSwitcher: (hidden) => {
+                const mounted = this.serverSubInterfaces.get(LOGOUT_TAB_PANE_UID)?.payload;
+                if (mounted && (mounted.groupId | 0) !== WORLDSWITCHER_GROUP) this.logoutTabMount = mounted;
+                this.mountSubInterface({ targetUid: LOGOUT_TAB_PANE_UID, groupId: WORLDSWITCHER_GROUP, type: mounted?.type ?? 1, hiddenUids: hidden });
+            },
+            mountLogoutTab: () =>
+                this.mountSubInterface(this.logoutTabMount ?? { targetUid: LOGOUT_TAB_PANE_UID, groupId: LOGOUT_GROUP, type: 1 }, true),
+            showLogoutTab: () => this.switchToTab(LOGOUT_TAB, true),
+            runOp: (widget, opIndex) => {
+                const node = widget as any;
+                const context = { opIndex, mouseX: 0, mouseY: 0 };
+                const ran = node.eventHandlers?.onOp ? this.cs2Vm?.invokeEventHandler(node, "onOp", context) : false;
+                if (!ran && node.onOp) this.executeScriptListener(node, node.onOp, context);
+            },
+            rebuild: () => markVarTransmit(VARP_WORLDSWITCHER),
+            getVarbit: (id) => this.varManager?.getVarbit(id) ?? 0,
+            setVarbit: (id, value) => {
+                this.varManager?.setVarbit(id, value);
+            },
+            playSound: (id) => this.soundEffectSystem?.playSoundEffect(id, { loops: 0, delayMs: 0 }),
+            switchToServer: (index, confirmed) => this.switchToServer(index, confirmed),
+            stopConfirming: () => new Promise<void>((resolve) => {
+                const vars = this.varManager;
+                if (!vars) return resolve();
+                vars.setVarbit(VARBIT_WORLDSWITCHER_DISABLE_CONFIRMATION, 1);
+                if (!isServerConnected()) return resolve();
+                // Sent whole, as the varps of All Settings' other rows are; the world keeps this
+                // row's bit from it (server/plugins/interface/Settings.plugin.js).
+                sendVarpTransmit(VARP_WORLDSWITCHER_CONFIRMATION, vars.getVarp(VARP_WORLDSWITCHER_CONFIRMATION));
+                // The world acts on it on the player's next turn, but on a logout at once
+                // (IMMEDIATE_PACKETS, server net/NetworkBuilder.ts): the hop's logout waits until
+                // three ticks have come back, by when the world has taken it.
+                let ticks = 0;
+                const done = () => {
+                    unsubscribe();
+                    clearTimeout(timer);
+                    resolve();
+                };
+                const unsubscribe = subscribeTick(() => {
+                    if (++ticks >= 3) done();
+                });
+                const timer = setTimeout(done, 5000);
+            }),
+            logout: () => this.performLogout(),
+            askInChatbox: (title, options, answer) => this.askInChatbox(title, options, answer),
+            closeChatboxQuestion: () => this.closeChatboxQuestion(),
+            account: () => this.loginState.username,
+            load: (key) => readLocalStorageItem(key) ?? null,
+            save: (key, value) => {
+                writeLocalStorageItem(key, value);
+            },
+        });
+    }
+
+    /**
+     * A question the client itself asks, in the game's own options dialogue (chatmenu, 219)
+     * in the chatbox, opened as the server opens one (OptionDialogue.send). The options answer
+     * here and not to the world: they are not made its "continue" buttons, a click runs `answer`
+     * with the option's place (from 0), and so does the option's number key.
+     */
+    private askInChatbox(title: string, options: string[], answer: (option: number) => void): void {
+        const apply = this.handleWidgetPayload;
+        if (!apply || !this.widgetManager) return;
+        // A dialogue of the world's is in the chatbox: closed there too, as when walking away from it.
+        if (!this.chatboxQuestion && this.serverSubInterfaces.has(CHATBOX_MODAL_UID)) queuePacket(createPacket(ClientPacketId.IF_CLOSE));
+        apply({ action: "run_script", scriptId: SCRIPT_CHATBOX_RESET_BACKGROUND, args: [] });
+        apply({ action: "set_varbits", varbits: { [VARBIT_CHATMODAL_UNCLAMP]: 1 } });
+        apply({ action: "set_hidden", uid: CHATBOX_MODAL_UID, hidden: false });
+        apply({ action: "open_sub", targetUid: CHATBOX_MODAL_UID, groupId: CHATMENU_GROUP, type: 0 });
+        apply({ action: "run_script", scriptId: SCRIPT_CHATMENU_OPTIONS, args: [title, options.join("|")] });
+        // The script lists the options as the layer's children 1 to n (child 0 is the question).
+        const rows = this.widgetManager.getWidgetByUid(CHATMENU_OPTIONS_UID)?.children ?? [];
+        options.forEach((_, option) => {
+            const row = rows[option + 1] as any;
+            if (!row) return;
+            // "Continue", as an option of a dialogue reads in the menu; the op is what makes it clickable.
+            row.jsListeners = { ...(row.jsListeners ?? {}), onOp: () => this.chatboxQuestion?.(option) };
+            row.hasListener = true;
+            setAction(row, 0, "Continue");
+        });
+        this.chatboxQuestion = answer;
+    }
+
+    private closeChatboxQuestion(): void {
+        this.chatboxQuestion = undefined;
+        const apply = this.handleWidgetPayload;
+        if (!apply || this.widgetManager?.getSubInterface(CHATBOX_MODAL_UID)?.group !== CHATMENU_GROUP) return;
+        apply({ action: "close_sub", targetUid: CHATBOX_MODAL_UID });
+        apply({ action: "set_hidden", uid: CHATBOX_MODAL_UID, hidden: true });
+        apply({ action: "set_varbits", varbits: { [VARBIT_CHATMODAL_UNCLAMP]: 0 } });
+    }
+
+    /** Something else took the chatbox, or the game was left: the question is no longer asked. */
+    private forgetChatboxQuestion(): void {
+        if (!this.chatboxQuestion) return;
+        this.chatboxQuestion = undefined;
+        this.worldSwitcher.questionReplaced();
     }
 
     private mobilePopoutLayoutQueued = false;
@@ -4703,6 +4887,9 @@ export class OsrsClient {
                 }
             }
         }
+
+        // After the layout above, so the cache's width test reads the sizes now on screen.
+        fitAllSettingsBesideSidePanel(widgetManager, (id) => this.runClientScriptWithInts(id, []));
 
     }
 
@@ -6630,6 +6817,7 @@ export class OsrsClient {
                 // Clear widgets
                 this.widgetManager?.clear();
                 this.heldWidgetProperties.clear();
+                this.forgetChatboxQuestion();
 
                 // Reset login state
                 this.loginState.reset();
@@ -7032,7 +7220,7 @@ export class OsrsClient {
             initPlayerSyncHuffman(this.cacheSystem);
             this.loaderFactory = getCacheLoaderFactory(cache.info, this.cacheSystem);
 
-            this.textureLoader = this.loaderFactory.getTextureLoader();
+            this.textureLoader = new GearTextureLoader(this.loaderFactory.getTextureLoader());
             this.modelLoader = this.loaderFactory.getModelLoader();
             this.seqTypeLoader = this.loaderFactory.getSeqTypeLoader();
             this.seqFrameLoader = this.loaderFactory.getSeqFrameLoader();
@@ -7077,6 +7265,8 @@ export class OsrsClient {
                         gePrice,
                         haPrice,
                         tradeable: obj?.isTradable === true,
+                        cost: obj?.price ?? 0,
+                        stackable: obj?.stackability === ObjStackability.ALWAYS,
                     };
                 } catch {
                     return {
@@ -7894,10 +8084,6 @@ export class OsrsClient {
 
     private applyDisplayDefaults(): void {
         this.renderDistance = clampRenderDistance(this.renderDistance);
-        // CS2 mobile_setfps can leave targetFps stuck at ~20; desktop must not keep that.
-        if (!isMobileMode && this.targetFps > 0 && this.targetFps < 60) {
-            this.targetFps = DEFAULT_FPS_LIMIT;
-        }
         try {
             if (this.renderer) {
                 this.renderer.fpsLimit = this.targetFps;
@@ -7917,11 +8103,7 @@ export class OsrsClient {
     }
 
     setTargetFps(limit: number): void {
-        let next = Number.isFinite(limit) ? Math.max(0, limit | 0) : 0;
-        // Ignore CS2/mobile battery caps on desktop (values like 20 pin the limiter).
-        if (!isMobileMode && next > 0 && next < 60) {
-            next = DEFAULT_FPS_LIMIT;
-        }
+        const next = Number.isFinite(limit) ? Math.max(0, limit | 0) : 0;
         this.targetFps = next;
         try {
             if (this.renderer) {
@@ -8324,6 +8506,11 @@ export class OsrsClient {
             }
             if (block.faceTile) {
                 applyNpcFaceTile(this.npcEcs, ecsId, block.faceTile);
+            }
+            if (block.faceAngle) {
+                // Instant sets the drawn angle too: the only way to turn an NPC whose turn speed is 0.
+                this.npcEcs.setTargetRot(ecsId, block.faceAngle.angle);
+                if (block.faceAngle.instant) this.npcEcs.setRotation(ecsId, block.faceAngle.angle);
             }
             if (typeof block.faceEntity === "number") {
                 this.npcEcs.setInteractionIndex(ecsId, block.faceEntity | 0);
@@ -8774,6 +8961,11 @@ export class OsrsClient {
         this.worldMap.markWorldMapImageTextureUploaded(key);
     }
 
+    /** The current area's whole-map picture, drawn under its tiles. */
+    getWorldMapCompositeTexture(): { key: string; pixels: Uint8Array; width: number; height: number } | undefined {
+        return this.worldMap.getWorldMapCompositeTexture();
+    }
+
     getWorldMapIcons(mapX: number, mapY: number, level: number = 0): MinimapIcon[] | undefined {
         // Edited regions draw their minimap picture on the world map; use its icons too.
         if (
@@ -8798,6 +8990,12 @@ export class OsrsClient {
         }>,
     ): void {
         this.worldMap.retainWorldMapImageTiles(tiles);
+    }
+
+    prefetchWorldMapImageTiles(
+        tiles: Array<{ mapX: number; mapY: number; level?: number; sourceTile?: { mapX: number; mapY: number; level?: number } }>,
+    ): void {
+        this.worldMap.prefetchWorldMapImageTiles(tiles);
     }
 
     clearWorldMapImages(): void {
@@ -9049,7 +9247,10 @@ export class OsrsClient {
         } catch (err) {
             console.warn("[OsrsClient] WidgetManager clear error:", err);
         }
+        this.customInterfaces?.resetSession();
         this.serverSubInterfaces.clear();
+        this.logoutTabMount = undefined;
+        this.forgetChatboxQuestion();
         this.forgetSentInventories();
 
         // Clear ground items

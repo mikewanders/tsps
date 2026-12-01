@@ -2,14 +2,21 @@
 let core;
 let api;
 let CRAWLING, AIRBORNE, KQ_IDS, KQ_WORKER;
-let KqWorker, WorkerDespawnTask, KalphiteQueenCombat, TransformTask, RevertTask;
+let KqWorker, WorkerDespawnTask, KalphiteQueenCombat, DeathAnimationTask, MoltStartTask, TransformTask, RevertTask;
 const rangedPrayerDrains = new WeakSet();
-/** Queens between the first form's death and the airborne form taking over (TRANSFORMATION_TICKS). */
+/** Queens between the first form's death and the airborne form taking over (MOLT_DELAY_TICKS + TRANSFORMATION_TICKS). */
 const molting = new WeakSet();
 
 const KQ_HITPOINTS = 255;
 const KQ_AGGRESSION = { aggressive: true, aggressiveTolerance: false, combatFollowDistance: 9, huntRange: 9 };
-const TRANSFORMATION_TICKS = 20;
+// Wiki: Kalphite Queen: the transition takes 20 game ticks from the first form's death. rsprox
+// (docs/kalphite-queen.md): the molt (sequence 6270) starts 7 or 8 ticks after her last hitsplat, then
+// she can be hit 12 ticks into it. Sequence 6270 and molt graphic 1055's sequence 6269 both last
+// 345 client cycles, or 11.5 ticks at 30 cycles per tick.
+const MOLT_DELAY_TICKS = 8;
+const TRANSFORMATION_TICKS = 12;
+// rsprox (154 molts): she plays kalphite_update_queen_death exactly 4 ticks before the molt packet.
+const DEATH_ANIMATION_LEAD_TICKS = 4;
 const AIRBORNE_TIMEOUT_TICKS = 2_000;
 const WORKER_LIFETIME_TICKS = 100;
 const ROPE_LIFETIME_TICKS = 200;
@@ -32,6 +39,7 @@ const CHAMBER_ROPE_TUNNEL = 10230;
 const CHAMBER_AREA = { minX: 3456, maxX: 3519, minY: 9472, maxY: 9535, z: 0 };
 const SURFACE_EXIT_ROPE = 3829;
 const CHAMBER_EXIT_ROPE = 3832;
+const DEATH_ANIMATION = 6242; // kalphite_update_queen_death
 const MOLT_ANIMATION = 6270;
 const MOLT_GRAPHIC = 1055;
 const MAGIC_PROJECTILE = 280;
@@ -75,6 +83,10 @@ function isAirborne(npc) {
   return npc?.getId?.() === AIRBORNE || npc?.getId?.() === core.NpcIdentifiers.KALPHITE_QUEEN_5;
 }
 
+function isMolting(npc) {
+  return molting.has(npc);
+}
+
 /**
  * An Echo Queen (Echo.KalphiteQueen) is re-dressed as each form she takes. The Wiki gives her
  * three attack maxima rather than one, refreshed with every form. Answers whether EchoBosses
@@ -98,14 +110,11 @@ function configureAggression() {
 
 /** Keep the ranged roll before protection, while PendingHit still applies all damage reductions. */
 function createHit(character, target, method, delay) {
-  const style = method.type() === core.CombatType.MELEE ? "melee" : method.type() === core.CombatType.RANGED ? "ranged" : "magic";
-  const maximum = character.__echoKqMaxHits?.find(entry => entry.label === style)?.maxHit;
-  const hasStyleMaximum = character.__echoKq && Number.isInteger(maximum) && maximum >= 0;
   const drainsPrayer = method.type() === core.CombatType.RANGED && target.isPlayer();
-  if (!hasStyleMaximum && !drainsPrayer) {
+  if (!drainsPrayer) {
     return new core.PendingHit(character, target, method, delay);
   }
-  const rolled = core.Misc.randomInclusive(0, hasStyleMaximum ? maximum : core.DamageFormulas.sourceMaxHit(character, core.CombatType.RANGED));
+  const rolled = core.Misc.randomInclusive(0, core.DamageFormulas.sourceMaxHit(character, core.CombatType.RANGED));
   const hit = new core.PendingHit(character, target, method, { delay, damage: rolled });
   // The Wiki specifies a positive roll, even when Protect from Missiles blocks it.
   if (drainsPrayer && rolled > 0) rangedPrayerDrains.add(hit);
@@ -134,9 +143,18 @@ function defineTypes() {
     }
 
     type() { return this.attackType; }
-    attackDistance() { return 8; }
+    // An Echo Queen holds her ground once engaged (EchoFight.KalphiteQueen.js).
+    attackDistance(character) { return character?.__echoKq?.fight?.reach?.() ?? 8; }
 
     start(character, target) {
+      // An Echo Queen attacks on her fight's tick (EchoFight.KalphiteQueen.js); the engine only brings her in.
+      const fight = character.__echoKq?.fight;
+      if (fight) {
+        this.echo = true;
+        character.getCombat().setAttackDelay(2);
+        fight.engage();
+        return;
+      }
       // The provider constructs a fresh method each attack, so choose at launch.
       if (character.calculateDistance(target) <= 1) {
         const roll = core.Misc.randomInclusive(0, 3);
@@ -151,6 +169,7 @@ function defineTypes() {
     }
 
     hits(character, target) {
+      if (this.echo) return [];
       // Projectile hits land with the flight's end (70 cycles: 3 ticks), not before it (#1862).
       const delay = this.attackType === core.CombatType.MELEE ? 1 : core.Projectile.ticksToLand(PROJECTILE_END);
       const hits = [createHit(character, target, this, delay)];
@@ -205,6 +224,34 @@ function defineTypes() {
     }
   }
 
+  class DeathAnimationTask extends core.Task {
+    constructor(npc) { super(MOLT_DELAY_TICKS - DEATH_ANIMATION_LEAD_TICKS, npc); this.npc = npc; }
+    execute() {
+      if (molting.has(this.npc) && this.npc.isRegistered?.() && this.npc.getHitpoints?.() > 0) {
+        this.npc.performAnimation(new core.Animation(DEATH_ANIMATION));
+      }
+      this.stop();
+    }
+  }
+
+  class MoltStartTask extends core.Task {
+    constructor(npc) { super(MOLT_DELAY_TICKS, npc); this.npc = npc; }
+    execute() {
+      if (this.npc.isRegistered?.() && this.npc.getHitpoints?.() > 0) {
+        this.npc.setNpcTransformationId(AIRBORNE);
+        configureEcho(this.npc, "air");
+        this.npc.performAnimation(new core.Animation(MOLT_ANIMATION));
+        // An Echo Queen emerges in her own graphic and legs.
+        if (this.npc.__echoKq?.fight) this.npc.__echoKq.fight.molt();
+        else this.npc.performGraphic(new core.Graphic(MOLT_GRAPHIC));
+        core.TaskManager.submit(new TransformTask(this.npc));
+      } else {
+        molting.delete(this.npc);
+      }
+      this.stop();
+    }
+  }
+
   class TransformTask extends core.Task {
     constructor(npc) { super(TRANSFORMATION_TICKS, npc); this.npc = npc; }
     execute() {
@@ -232,7 +279,7 @@ function defineTypes() {
     }
   }
 
-  return { KqWorker, WorkerDespawnTask, KalphiteQueenCombat, TransformTask, RevertTask };
+  return { KqWorker, WorkerDespawnTask, KalphiteQueenCombat, DeathAnimationTask, MoltStartTask, TransformTask, RevertTask };
 }
 
 function transformFirstForm(event) {
@@ -246,11 +293,8 @@ function transformFirstForm(event) {
   npc.setHitpoints(1);
   npc.getCombat().reset();
   npc.getCombat().getHitQueue().clear();
-  npc.setNpcTransformationId(AIRBORNE);
-  configureEcho(npc, "air");
-  npc.performAnimation(new core.Animation(MOLT_ANIMATION));
-  npc.performGraphic(new core.Graphic(MOLT_GRAPHIC));
-  core.TaskManager.submit(new TransformTask(npc));
+  core.TaskManager.submit(new DeathAnimationTask(npc));
+  core.TaskManager.submit(new MoltStartTask(npc));
 }
 
 /**
@@ -450,6 +494,20 @@ function awardConditionalDrops({ killer, npc }) {
   }
 }
 
+/** Her loot lands on her middle tile, the Echo's as the normal Queen's. */
+/** Her middle tile, where her loot lands. */
+function middleTile(npc) {
+  const half = Math.floor(Math.max(1, npc.getSize?.() ?? 1) / 2);
+  const at = npc.getLocation();
+  return new core.Location(at.getX() + half, at.getY() + half, at.getZ());
+}
+
+function dropOnMiddle(where) {
+  const npc = where.npc;
+  if (!isKq(npc) || !where.location) return;
+  where.location = middleTile(npc);
+}
+
 /** The collection log's "Kalphite Queen kills" are this plugin's own count. */
 function collectionLogCount(request) {
   if (request.category === "Kalphite Queen") request.count = Math.max(0, Number(request.player.getAttribute(KILL_COUNT_ATTRIBUTE)) || 0);
@@ -468,7 +526,7 @@ function attach(pluginApi) {
   AIRBORNE = core.NpcIdentifiers.KALPHITE_QUEEN_3;
   KQ_IDS = [CRAWLING, AIRBORNE, core.NpcIdentifiers.KALPHITE_QUEEN_4, core.NpcIdentifiers.KALPHITE_QUEEN_5];
   KQ_WORKER = core.NpcIdentifiers.KALPHITE_WORKER_3;
-  ({ KqWorker, WorkerDespawnTask, KalphiteQueenCombat, TransformTask, RevertTask } = defineTypes());
+  ({ KqWorker, WorkerDespawnTask, KalphiteQueenCombat, DeathAnimationTask, MoltStartTask, TransformTask, RevertTask } = defineTypes());
   configureAggression();
   core.NpcDefinition.forId(CRAWLING).setRespawn(50);
   api.onCustomEvent("collection-log:category-count", collectionLogCount);
@@ -480,6 +538,7 @@ function attach(pluginApi) {
   api.onNpcBeforeDeath(transformFirstForm);
   api.onCustomEvent("combat:damage-apply", holdMoltDamage);
   api.onNpcDeath(awardConditionalDrops);
+  api.onCustomEvent("npc-drops:location", dropOnMiddle);
   api.onCombatHitRoll(forceKqAccuracy);
   api.onCombatHitRoll(hatchWorker);
   api.onItemOnObject(attachSurfaceRope, { noted: false });
@@ -491,5 +550,7 @@ function attach(pluginApi) {
 
 module.exports = attach;
 module.exports.isAirborne = isAirborne;
+module.exports.isMolting = isMolting;
+module.exports.middleTile = middleTile;
 module.exports.configureEcho = configureEcho;
 module.exports._test = { createHit };

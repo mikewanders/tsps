@@ -1,3 +1,4 @@
+import { SampledAnimationRegistry } from "../../custom/animations/SampledAnimationRegistry";
 import { WorkerInputUpdates } from "./WorkerInputUpdates";
 import { BuildSteps } from "../../common/utils/BuildSteps";
 import JSZip from "jszip";
@@ -9,11 +10,13 @@ import {
     isCacheable,
     readSquare,
     recordVarReads,
+    setMapSquareCacheLimit,
     shouldStore,
     trackVarReads,
     varReadsMatch,
     writeSquare,
 } from "./MapSquareCache";
+import { setSceneChunkCacheLimits } from "../../render/loader/SceneChunkCache";
 import { isDefinitionDataset, loadFromPayload } from "../../common/gamemode/GamemodeContentStore";
 import { getDefinitionArchiveKey, replaceDefinitionArchives } from "../../custom/archives/ArchivedDefinitionStore";
 import type { ArchivedDefinitionBundle } from "../../rs/config/ArchivedDefinitionRegistry";
@@ -340,6 +343,14 @@ const mapBuilds = new Map<number, AbortController>();
 const inputUpdates = new WorkerInputUpdates();
 
 const worker = {
+    setPerformancePolicy(policy: {
+        mapSquareCacheLimit: number;
+        sceneChunkMaxSquares: number;
+        sceneChunkMaxBytes: number;
+    }): void {
+        setMapSquareCacheLimit(policy.mapSquareCacheLimit);
+        setSceneChunkCacheLimits(policy.sceneChunkMaxSquares, policy.sceneChunkMaxBytes);
+    },
     cancelLoad(id: number): void { mapBuilds.get(id)?.abort(); },
     addCacheChunk(index: number, chunk: ArrayBuffer): void {
         if (!sparseDat2) {
@@ -356,8 +367,11 @@ const worker = {
         // Payloads can update different datasets: preserve them all, in arrival order.
         return inputUpdates.update(Symbol(), () => {
             if (statePromise !== workerStatePromise) return;
+            const sampledRevision = SampledAnimationRegistry.revision;
             loadFromPayload(payload);
-            state?.objTypeLoader.clearCache();
+            if (payload.datasets.some(dataset => dataset.key !== "customSampledAnimations")) {
+                state?.objTypeLoader.clearCache();
+            }
             if (state && payload.datasets.some(isDefinitionDataset)) {
                 state.locTypeLoader.clearCache();
                 state.npcTypeLoader.clearCache();
@@ -365,6 +379,16 @@ const worker = {
                 state.locModelLoader.clearCache();
                 state.npcModelLoader.clearCache();
                 state.worldMapTiles?.invalidate();
+                state.npcPoses?.invalidate();
+            }
+            if (state && payload.datasets.some(dataset => dataset.key === "customAnimations")) {
+                state.seqTypeLoader.clearCache();
+                state.seqFrameLoader.clearCache();
+                state.npcPoses?.invalidate();
+            }
+            if (state && SampledAnimationRegistry.revision !== sampledRevision) {
+                state.seqTypeLoader.clearCache();
+                state.npcModelLoader.clearCache();
                 state.npcPoses?.invalidate();
             }
         });

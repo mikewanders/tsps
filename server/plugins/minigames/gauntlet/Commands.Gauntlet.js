@@ -24,15 +24,11 @@ function buildMap({ player, parts }) {
   return true;
 }
 
-/** ::gauntletstart [corrupted] - starts a run without Bryn's checks; your hands must be empty. */
+/** ::gauntletstart [corrupted] - starts a run without Bryn's checks, storing carried items normally. */
 function startRun({ player, parts }) {
   const corrupted = (parts?.slice(1) ?? []).some((arg) => arg.toLowerCase() === "corrupted");
   if (Run.runOf(player)) {
     player.sendMessage("You are already in a Gauntlet run.");
-    return true;
-  }
-  if (!Shared.isEmptyHanded(player)) {
-    player.sendMessage("Bank your inventory and equipment first: a run takes everything you carry when it ends.");
     return true;
   }
   Run.startRun(player, { corrupted });
@@ -41,7 +37,7 @@ function startRun({ player, parts }) {
 
 /** ::gauntletboss - ends the preparation now and takes you to the Hunllef. */
 function skipToBoss({ player }) {
-  const run = Run.runOf(player);
+  const run = Run.runInside(player);
   if (!run || run.stage !== "prep") {
     player.sendMessage("Start a Gauntlet run before using ::gauntletboss.");
     return true;
@@ -52,7 +48,7 @@ function skipToBoss({ player }) {
 
 /** ::gauntlettime <seconds> - sets the preparation time left. */
 function setPrepTime({ player, parts }) {
-  const run = Run.runOf(player);
+  const run = Run.runInside(player);
   const seconds = Number(parts?.[1]);
   if (!run || run.stage !== "prep" || !Number.isFinite(seconds) || seconds < 0) {
     player.sendMessage("Use ::gauntlettime <seconds> during a run's preparation.");
@@ -72,8 +68,8 @@ const EGNIOL_4 = 23885;
  * the halberd, four Egniol potions, four crystal paddlefish and paddlefish in the rest.
  */
 function gearUp({ player, parts }) {
-  const run = Run.runOf(player);
-  if (!run) {
+  const run = Run.runInside(player);
+  if (!run || (run.stage !== "prep" && run.stage !== "boss")) {
     player.sendMessage("Start a Gauntlet run before using ::gauntletgear.");
     return true;
   }
@@ -117,6 +113,31 @@ function setReward({ player, parts }) {
   return true;
 }
 
+/**
+ * ::gauntletecho - a Leagues VI character goes straight into the Echo of the Corrupted Gauntlet,
+ * without Bryn's checks: the Tirannwn echo orb is given if missing, and carried items are stored
+ * as on a normal entry.
+ */
+function startEcho({ player }) {
+  if (Run.runOf(player)) {
+    player.sendMessage("Leave your Gauntlet run before using ::gauntletecho.");
+    return true;
+  }
+  const orb = Shared.core().ItemIdentifiers.TIRANNWN_ECHO_ORB;
+  const inventory = player.getInventory();
+  const given = !inventory.contains(orb);
+  if (given && inventory.getFreeSlots() <= 0) {
+    player.sendMessage("You need a free inventory space for the echo orb.");
+    return true;
+  }
+  if (given) inventory.adds(orb, 1).refreshItems();
+  player.moveTo(Shared.loc(Shared.LOBBY));
+  if (require("./Echo.Gauntlet").begin(player)) return true;
+  if (given) inventory.delete(orb, 1).refreshItems();
+  player.sendMessage("The Echo of the Hunllef needs a Leagues VI character.");
+  return true;
+}
+
 function toLobby({ player }) {
   if (Run.runOf(player)) {
     player.sendMessage("Leave your Gauntlet run before using ::gauntlet.");
@@ -136,4 +157,5 @@ module.exports = function registerGauntletCommands(api) {
   api.registerCommand("gauntlettime", setPrepTime, DEVELOPER, "Set Gauntlet preparation time");
   api.registerCommand("gauntletgear", gearUp, DEVELOPER, "Give Gauntlet equipment");
   api.registerCommand("gauntletreward", setReward, DEVELOPER, "Set Gauntlet rewards");
+  api.registerCommand("gauntletecho", startEcho, DEVELOPER, "Start the Echo of the Corrupted Gauntlet");
 };

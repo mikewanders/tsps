@@ -213,8 +213,6 @@ module.exports = function registerLandOfTheGoblinsQuest(api) {
     NpcIdentifiers.REDEYES, // 11272
     NpcIdentifiers.STRONGBONES, // 11273
   ];
-  const STRONGBONES_INDEX = CRYPT_ATTACKER_NPC_IDS.indexOf(NpcIdentifiers.STRONGBONES);
-  const SKOBLIN_NPC_ID = NpcIdentifiers.SKOBLIN; // 11268, summoned by Strongbones
   const CRYPT_GHOST_NPC_IDS = [
     NpcIdentifiers.SNOTHEAD_2, // 11274
     NpcIdentifiers.SNAILFEET_2, // 11275
@@ -614,6 +612,28 @@ module.exports = function registerLandOfTheGoblinsQuest(api) {
     inventory.deleteAtSlot(mushroomSlot, 1);
     vial.setId(BLACK_DYE_ITEM_ID);
     inventory.refreshItems();
+    // The Golem's transcript (Wiki); its revision 242 capture (tick 1309) and local recording
+    // 1001607 read "You crush the mushroom and create some black dye.", in the same item box.
+    const { DialogueChainBuilder, ItemStatementDialogue } = api.core;
+    player.getDialogueManager().startDialogues(new DialogueChainBuilder()
+      .add(new ItemStatementDialogue(0, BLACK_DYE_ITEM_ID, "You crush the mushroom and pour the juice into a vial.")));
+  }
+
+  /** Wiki (The Golem transcript): the pestle on the mushroom with no vial spills it. */
+  function spillDye(player, mushroomSlot) {
+    const inventory = player.getInventory();
+    const items = inventory.getItems?.();
+    const slot = items && Number.isInteger(mushroomSlot) && items[mushroomSlot]?.getId() === BLACK_MUSHROOM_ITEM_ID
+      ? mushroomSlot : items?.findIndex((item) => item?.getId() === BLACK_MUSHROOM_ITEM_ID) ?? -1;
+    if (items && restricted(items[slot])) {
+      player.sendMessage(PRESET_TEXT);
+      return;
+    }
+    if (slot >= 0) inventory.deleteAtSlot(slot, 1);
+    else inventory.deleteNumber(BLACK_MUSHROOM_ITEM_ID, 1);
+    const { DialogueChainBuilder, StatementDialogue } = api.core;
+    player.getDialogueManager().startDialogues(new DialogueChainBuilder()
+      .add(new StatementDialogue(0, "You crush the mushroom, but you have no vial to put the dye in and it goes everywhere!")));
   }
 
   /** Keys can legitimately be banked; a banked key is owned and must not be duplicated. */
@@ -1481,12 +1501,6 @@ module.exports = function registerLandOfTheGoblinsQuest(api) {
     { x: 3744, y: 4389 },
     { x: 3742, y: 4391 },
   ];
-  // Walkable tiles around Strongbones' grave for the Skoblins he summons.
-  const SKOBLIN_SPAWN_TILES = [
-    { x: 3741, y: 4390 },
-    { x: 3743, y: 4390 },
-    { x: 3742, y: 4392 },
-  ];
 
   function sayGraveName(player, objectId) {
     if (!questActive(player) || !hasBit(player, BIT_CRYPT_UNLOCKED)) {
@@ -1497,12 +1511,9 @@ module.exports = function registerLandOfTheGoblinsQuest(api) {
     if (index === -1 || hasCryptBit(player, index)) return;
     if (tracked(player).has(`crypt-attacker-${index}`)) return;
     player.sendMessage("You say the name of the ancient high priest.");
-    spawnTracked(player, `crypt-attacker-${index}`, CRYPT_ATTACKER_NPC_IDS[index], GRAVE_SPAWN_TILES[index]);
-    if (index === STRONGBONES_INDEX) {
-      SKOBLIN_SPAWN_TILES.forEach((tile, i) => {
-        spawnTracked(player, `crypt-skoblin-${i}`, SKOBLIN_NPC_ID, tile);
-      });
-    }
+    const npc = spawnTracked(player, `crypt-attacker-${index}`, CRYPT_ATTACKER_NPC_IDS[index], GRAVE_SPAWN_TILES[index]);
+    // The fight itself, Strongbones' skoblins too: hopespearswill/Combat.HopespearsWill.js.
+    if (npc) api.emitCustomEvent("high-priest:rise", { player, npc });
   }
 
   function handleNpcDeath(event) {
@@ -1514,9 +1525,6 @@ module.exports = function registerLandOfTheGoblinsQuest(api) {
     const location = npc.getLocation();
     api.removeNpc(npc);
     tracked(killer).delete(`crypt-attacker-${index}`);
-    if (index === STRONGBONES_INDEX) {
-      SKOBLIN_SPAWN_TILES.forEach((_, i) => removeTracked(killer, `crypt-skoblin-${i}`));
-    }
     setCryptBit(killer, index);
     const ghost = api.spawnNpc({
       id: CRYPT_GHOST_NPC_IDS[index],
@@ -1767,11 +1775,12 @@ module.exports = function registerLandOfTheGoblinsQuest(api) {
     const pestle = first === PESTLE_AND_MORTAR_ITEM_ID ? second : second === PESTLE_AND_MORTAR_ITEM_ID ? first : null;
     if (pestle === BLACK_MUSHROOM_ITEM_ID) {
       event.handled = true;
+      const mushroomSlot = first === BLACK_MUSHROOM_ITEM_ID ? event.usedItemSlot : event.usedWithItemSlot;
       if (!held(player, VIAL_ITEM_ID)) {
-        player.sendMessage("You need an empty vial to make the dye.");
+        spillDye(player, mushroomSlot);
         return;
       }
-      grindDye(player, { mushroomSlot: first === BLACK_MUSHROOM_ITEM_ID ? event.usedItemSlot : event.usedWithItemSlot });
+      grindDye(player, { mushroomSlot });
       return;
     }
     const mail = first === GOBLIN_MAIL_ITEM_ID ? second : second === GOBLIN_MAIL_ITEM_ID ? first : null;

@@ -29,6 +29,7 @@ const PUBLIC_SPAWN = Object.freeze([...DATA.lairs.public.spawnTile]);
 const TASK_SPAWN = Object.freeze([...DATA.lairs.task.spawnTile]);
 /** Dungeon side: the player stands here before climbing down. */
 const OUTSIDE_TILE = Object.freeze([...DATA.outsideTile]);
+const EXIT_TILE = Object.freeze([...DATA.exitTile]);
 /** The ladder's own tile, as clicked in captures 89/3433 (oploc 3831 at 1911, 4367). */
 const ENTRANCE_TILE = Object.freeze([...DATA.entranceTile]);
 /** The ::teleports landing, by the ladder room. */
@@ -82,6 +83,9 @@ const SPINOLYP_RANGED_CHANCE = 0.6;
 /** Spinolyp magic drains 1 prayer on a damaging hit (Mod Ash; spectral halves it). */
 const SPINOLYP_PRAYER_DRAIN = 1;
 
+/** The Echo kings' fight (Echo.DagannothKings.js, EchoFight.DagannothKings.js). */
+const ECHO = DATA.echo;
+
 /** Surfaced spinolyp id -> submerged water id (order-paired; estimate). */
 const DIVE_PAIRS = new Map(SPINOLYP_IDS.map((id, index) => [id, WATER_IDS[index]]));
 /** Submerged water id -> surfaced spinolyp id. */
@@ -111,6 +115,29 @@ const inEitherLair = (at) => inPublicLair(at) || inTaskLair(at);
 function isKing(npc) {
   return !!npc?.__echoKings || KING_IDS.includes(npc?.getId?.());
 }
+
+/** One of an Echo encounter's three kings. */
+function isEchoKing(npc) {
+  return !!npc?.__echoKings;
+}
+
+const cacheIds = new Map();
+/** Cache id of a gameval name (`kind` seq, spotanim, loc or npc), resolved once; -1 when unknown. */
+function cacheId(kind, name) {
+  if (!name) return -1;
+  const key = `${kind}:${name}`;
+  if (!cacheIds.has(key)) {
+    const { CacheDefinitions } = core;
+    const found = kind === "seq" ? CacheDefinitions.getSeqId(name)
+      : kind === "spotanim" ? CacheDefinitions.getSpotanimId(name)
+        : kind === "loc" ? CacheDefinitions.getLocId(name) : CacheDefinitions.getNpcId(name);
+    cacheIds.set(key, Number.isInteger(found) ? found : -1);
+  }
+  return cacheIds.get(key);
+}
+
+/** Recorded projectile heights are wire values; `PacketSender.sendProjectile` multiplies by 4. */
+const engineHeight = (wire) => Math.round(wire / 4);
 
 function isSpinolyp(npc) {
   const id = npc?.getId?.();
@@ -150,13 +177,13 @@ function playersAround(npc, at, radius, fetchRadius = radius) {
 module.exports = {
   DATA, SUPREME_ID, PRIME_ID, REX_ID, SPINOLYP_IDS, WATER_IDS, KING_IDS,
   LADDER_ID, EXIT_LADDER_ID, ENTRANCE_TILE,
-  PUBLIC_LAIR, TASK_LAIR, PUBLIC_SPAWN, TASK_SPAWN, OUTSIDE_TILE, TELEPORT_TILE,
+  PUBLIC_LAIR, TASK_LAIR, PUBLIC_SPAWN, TASK_SPAWN, OUTSIDE_TILE, EXIT_TILE, TELEPORT_TILE,
   AGGRO_TILES, ANIM, PROJECTILE, PRIME_CAST_SOUND, SUPREME_IMPACT_SOUND,
   ATTACK_SPEED, PRIME_DISTANCE, SUPREME_DISTANCE,
   PRIME_SPLASH_RADIUS, SUPREME_SPLASH_RADIUS, HIT_DELAY, MAX_HIT,
   RESPAWN_TICKS, DEATH_TICKS, SPINOLYP_RANGED_CHANCE, SPINOLYP_PRAYER_DRAIN,
-  DIVE_PAIRS, EMERGE_PAIRS,
-  init, location, within, inPublicLair, inTaskLair, inEitherLair,
+  DIVE_PAIRS, EMERGE_PAIRS, ECHO,
+  init, isEchoKing, cacheId, engineHeight, location, within, inPublicLair, inTaskLair, inEitherLair,
   isKing, isSpinolyp, isSubmerged, tileDistance, edgeDistance, playersAround,
   get api() { return api; },
   get core() { return core; },

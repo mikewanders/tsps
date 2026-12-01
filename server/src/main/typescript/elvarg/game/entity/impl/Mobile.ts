@@ -1,3 +1,4 @@
+import { ActorPresentation } from '../../model/ActorPresentation';
 import { lazyRequire } from "../../../util/LazyRequire";
 import { Entity } from "../Entity";
 import { getSequenceForcedPriority } from "../../cache/NpcAnimationScanner";
@@ -318,6 +319,7 @@ export abstract class Mobile extends Entity {
         this.slotGraphics?.clear();
         this.displayedHealth = null;
         this.healthBarHidden = false;
+        this.healthBarShown = false;
         this.tintState = null;
     }
 
@@ -340,19 +342,26 @@ export abstract class Mobile extends Entity {
     private displayedHealth: { current: number; max: number; bar?: { id: number; width: number } } | null = null;
     /** This tick's hits go out without a health bar (`showHitsplat(..., false)`). */
     private healthBarHidden = false;
+    /** The health bar goes out this tick even without a hit (`showHealthBar`). */
+    private healthBarShown = false;
 
     /**
      * Shows a hitsplat that changes nothing - a meter other than hitpoints, such as the
      * Wintertodt's cold on the warmth meter. `splat` is the cache hitsplat for the target and
-     * for everyone else; `health`, when given, is what the health bar shows with it, and `false`
-     * sends the splat with no health bar at all.
+     * for everyone else; null uses the normal hitmask, source and max-hit rules. `health`, when
+     * given, is what the health bar shows with it, and `false` sends the splat with no health bar.
      */
     showHitsplat(
         damage: number,
-        splat: { mine: number; others: number },
+        splat: { mine: number; others: number } | null,
         health?: { current: number; max: number; bar?: { id: number; width: number } } | false,
+        source?: Mobile | null,
+        maxHit?: number,
     ): void {
-        const hit = new HitDamage(Math.max(0, Math.trunc(damage)), HitMask.RED).setSplatTypes(splat.mine, splat.others);
+        const hit = new HitDamage(Math.max(0, Math.trunc(damage)), HitMask.RED);
+        if (splat) hit.setSplatTypes(splat.mine, splat.others);
+        if (source) hit.setSource(source);
+        if (maxHit != null) hit.setRolledMaximum(maxHit);
         this.addTickHit(hit);
         if (health === false) this.healthBarHidden = true;
         else if (health) this.displayedHealth = health;
@@ -360,6 +369,19 @@ export abstract class Mobile extends Entity {
 
     isHealthBarHidden(): boolean {
         return this.healthBarHidden;
+    }
+
+    /**
+     * Sends the health bar with this tick's update though nothing hit the actor: its hitpoints
+     * changed some other way (a pool of hitpoints shared with another NPC).
+     */
+    showHealthBar(): void {
+        this.healthBarShown = true;
+        this.getUpdateFlag().flag(Flag.HIT);
+    }
+
+    isHealthBarShown(): boolean {
+        return this.healthBarShown;
     }
 
     getDisplayedHealth(): { current: number; max: number; bar?: { id: number; width: number } } | null {
@@ -414,6 +436,14 @@ export abstract class Mobile extends Entity {
         if (animation == null) {
             return;
         }
+        if (animation.getId() >= 0 && animation.getId() !== Animation.DEFAULT_RESET_ANIMATION.getId()) {
+            const replacementId = ActorPresentation.for(this)?.animation;
+            if (replacementId !== undefined) {
+                const replacement = new Animation(replacementId, animation.getPriority());
+                replacement.delay = animation.getDelay();
+                animation = replacement;
+            }
+        }
         if (this.animation != null && animation != null) {
             if (this.animation.getPriority() > animation.getPriority()) {
                 return;
@@ -436,6 +466,7 @@ export abstract class Mobile extends Entity {
     }
 
     performGraphic(graphic: Graphic) {
+        if (this.isGraphicHandledByPresentation(graphic, 0)) return;
         if (this.graphic != null && graphic != null) {
             if (this.graphic.getPriority() > graphic.getPriority()) {
                 return;
@@ -460,8 +491,15 @@ export abstract class Mobile extends Entity {
             if (graphic) this.performGraphic(graphic);
             return;
         }
+        if (this.isGraphicHandledByPresentation(graphic, slot)) return;
         (this.slotGraphics ??= new Map()).set(index, graphic);
         this.getUpdateFlag().flag(Flag.GRAPHIC);
+    }
+
+    private isGraphicHandledByPresentation(graphic: Graphic | null, slot: number): boolean {
+        const look = ActorPresentation.for(this);
+        if (!look || graphic == null || graphic.getId() < 0) return false;
+        return Boolean(look.onGraphic?.(graphic, slot) || look.suppressGraphics);
     }
 
     /**

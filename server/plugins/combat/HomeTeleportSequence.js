@@ -15,6 +15,17 @@
  *
  * Until tick 21 the cast is interrupted by most actions (Wiki): walking or combat ends it,
  * and no cooldown starts. The cast never starts from a moving player in the first place.
+ *
+ * Casting again mid-cast starts the cast over: rsprox recording 1001238 (rev 231) clicks the
+ * spell at tick 10286 and again at 10288, which resets the animation on the second click's tick,
+ * draws the chalk circle (sound 193) a tick later, and lands once, 24 ticks after the second
+ * click; nothing of the first cast plays after it. So one cast runs per player (issue 6630: two
+ * ran side by side, each playing its sounds). Once the cast has locked (tick 21) a new one
+ * is refused and the teleport goes ahead.
+ *
+ * An item's own cast (`combatInterrupts: false`, a league relic's teleport item) is not ended by
+ * combat: rsprox.net 1137 ticks 6238-6254 casts the Evil Eye mid-fight, is hit and blocks during the
+ * cast, and still lands. Walking still interrupts it (#2876).
  */
 
 const BUSY_VARBIT = 12393;
@@ -55,19 +66,24 @@ function playStep(core, player, step) {
       radius: SOUND_RANGE,
     });
   }
+  // The caster's own sounds (synth_sound, each with its delay), as an item's recorded cast sends them.
+  for (const synth of step.synths ?? []) player.getPacketSender().sendSoundEffect(synth.id, 1, synth.delay ?? 0);
 }
 
-/** Walking, or fighting, interrupts the cast before its last ticks. */
-function interrupted(core, player, start) {
+/** Walking, or fighting (unless the cast says otherwise), interrupts the cast before its last ticks. */
+function interrupted(core, player, start, combatInterrupts = true) {
   return (
     !player.getLocation().equals(start) ||
     player.getMovementQueue().size() > 0 ||
-    core.CombatFactory.inCombat(player)
+    (combatInterrupts && core.CombatFactory.inCombat(player))
   );
 }
 
 /** The standard cast; a league's own animation set (LeagueAreaUnlocks) passes another. */
 const DEFAULT_CAST = { steps: STEPS, lockTick: LOCK_TICK, landTick: LAND_TICK };
+
+/** The cast each player has running: a new cast replaces it (see the top of this file). */
+const running = new WeakMap();
 
 /** Enabled home teleport animations, a bitmask in the picker's bit order (varp 4560); bit 0 is the default. */
 const TOGGLES_ATTRIBUTE = "home-teleport:animation-toggles";
@@ -103,7 +119,7 @@ function standingStill(player) {
   return (player.getMovementQueue?.()?.size?.() ?? 0) === 0;
 }
 
-/** { steps: [{ tick, animation, graphic?, height?, sound? }], lockTick, landTick } as a cast. */
+/** { steps: [{ tick, animation, graphic?, height?, sound?, synths? }], lockTick, landTick } as a cast. */
 function castOf(definition) {
   if (!definition) return DEFAULT_CAST;
   const steps = new Map();
@@ -111,7 +127,10 @@ function castOf(definition) {
     const own = Array.isArray(step) ? { tick: step[0], animation: step[1], graphic: step[2] } : step;
     steps.set(own.tick, own);
   }
-  return { steps, lockTick: definition.lockTick ?? LOCK_TICK, landTick: definition.landTick ?? LAND_TICK };
+  return {
+    steps, lockTick: definition.lockTick ?? LOCK_TICK, landTick: definition.landTick ?? LAND_TICK,
+    combatInterrupts: definition.combatInterrupts !== false,
+  };
 }
 
 /**
@@ -122,11 +141,17 @@ function castOf(definition) {
  */
 function startHomeTeleport(core, player, destination, onArrival, cast = chosenCast(player)) {
   const { steps: STEPS, lockTick: LOCK_TICK, landTick: LAND_TICK } = cast;
+  const combatInterrupts = cast.combatInterrupts !== false;
   // OSRS: the home teleport does not stop the player's walk, it simply cannot be cast
   // while moving. Refuse the click without clearing the route or playing tick 0.
   if (!standingStill(player)) {
     player.getPacketSender().sendVarbit(BUSY_VARBIT, 0);
     return null;
+  }
+  const previous = running.get(player);
+  if (previous?.isRunning()) {
+    if (previous.committed) return null;
+    previous.stop();
   }
   const start = player.getLocation().clone();
   reset(core, player);
@@ -140,13 +165,18 @@ function startHomeTeleport(core, player, destination, onArrival, cast = chosenCa
       super(1, player, false);
     }
 
+    /** Locked and not yet landed; after landing only the last animation reset is left. */
+    get committed() {
+      return locked && tick < LAND_TICK;
+    }
+
     execute() {
       tick++;
       if (!player.isRegistered() || player.getHitpoints() <= 0) {
         this.stop();
         return;
       }
-      if (!locked && tick > 0 && interrupted(core, player, start)) {
+      if (!locked && tick > 0 && interrupted(core, player, start, combatInterrupts)) {
         reset(core, player);
         this.stop();
         return;
@@ -179,6 +209,7 @@ function startHomeTeleport(core, player, destination, onArrival, cast = chosenCa
 
     stop() {
       super.stop();
+      if (running.get(player) === this) running.delete(player);
       if (locked && tick < LAND_TICK) {
         player.setTeleporting(false);
         player.getMovementQueue().setBlockMovement(false);
@@ -186,6 +217,7 @@ function startHomeTeleport(core, player, destination, onArrival, cast = chosenCa
       }
     }
   })();
+  running.set(player, task);
   core.TaskManager.submit(task);
   return task;
 }

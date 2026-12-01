@@ -113,6 +113,8 @@ export class Player extends Mobile {
     public static readonly STAT_RESTORE_LEFT_ATTRIBUTE = "stats:restore-ticks-left";
     /** Cycle the next drained-stat restore is due on (-1: not started). */
     private statRestoreDue = -1;
+    /** Until this world cycle the player is delayed (delayFor). */
+    private delayedUntil = -1;
     /** Cycle Rapid Restore's own restore is due on; it starts when the prayer is switched on. */
     private rapidRestoreDue = -1;
     /** Cycle the Hitpoints countdown started on; switching Rapid Heal on or off restarts it. */
@@ -356,7 +358,13 @@ export class Player extends Mobile {
      * Actions that should be done when this character is removed from the world.
      */
     public onRemove() {
-        this.onLogout();
+        try {
+            this.onLogout();
+        } finally {
+            // The NPCs and players it fought forget it, so they don't keep it in memory after it leaves,
+            // even when a logout step fails.
+            this.getCombat().forgetFights();
+        }
     }
 
     public appendDeath() {
@@ -507,12 +515,13 @@ export class Player extends Mobile {
             return;
         }
         this.arrivalAnimation = null;
+        const previousGeneration = this.getAnimationGeneration();
         super.performAnimation(animation);
         // Wiki: Animation stall. A swing's animation is measured here, the one place every
-        // source of one (styles, specials, spells) arrives. A seq turned away by priority was
-        // never started, so it must not be measured.
-        if (animation != null && this.getAnimation() === animation) {
-            this.getCombat().onAnimationStarted(animation.getId());
+        // source of one (styles, specials, spells) arrives. Measure the accepted sequence,
+        // including any presentation replacement.
+        if (this.getAnimationGeneration() !== previousGeneration) {
+            this.getCombat().onAnimationStarted(this.getAnimation().getId());
         }
     }
 
@@ -611,7 +620,8 @@ export class Player extends Mobile {
         this.processSkullTimer();
 
         // Increase run energy every tick not spent running (Wiki: Recovery).
-        if (!isBot && this.runEnergy < GameConstants.RUN_ENERGY_MAX_UNITS
+        const delayed = this.isDelayed();
+        if (!isBot && !delayed && this.runEnergy < GameConstants.RUN_ENERGY_MAX_UNITS
             && !this.getMovementQueue().didRunThisCycle()) {
             const restored = MovementQueue.runEnergyRestoreUnits(this);
             if (restored > 0) {
@@ -629,6 +639,25 @@ export class Player extends Mobile {
         if (this.getHitpoints() > 0) {
             timed("stats", () => this.processStatRestoration(World.getProcessCycle()));
         }
+    }
+
+    /**
+     * Delays the player for `ticks` ticks from now (isDelayed): run energy does not recover (an
+     * inference from Wiki: Energy and osrs-docs: Delays), and poison, venom and disease halt at 0
+     * (osrs-docs: Timers).
+     * Content that delays a player also holds their clicks and hits itself.
+     */
+    public delayFor(ticks: number): void {
+        this.delayedUntil = World.getProcessCycle() + Math.max(0, ticks | 0);
+    }
+
+    /** Ends a delay from delayFor early. */
+    public endDelay(): void {
+        this.delayedUntil = -1;
+    }
+
+    public isDelayed(): boolean {
+        return World.getProcessCycle() < this.delayedUntil;
     }
 
     /**
@@ -874,6 +903,8 @@ export class Player extends Mobile {
         }
         CombatPoisonEffect.resume(this);
         ArceuusSpells.syncDeathCharge(this);
+        // 3109 also holds All Settings row 316 (bit 31), which this copy may hold stale: the Settings
+        // plugin's login restore sends the row after this, so nothing may resend 3109 from here later.
         for (const [varpId, value] of Object.entries(this.audioSettings)) {
             const id = Number(varpId);
             // The music settings share varp 19 with bits the server owns.
@@ -891,7 +922,7 @@ export class Player extends Mobile {
             (this.status !== PlayerStatus.NONE || this.interfaceId >= 0 || this.dialogueManager.isActive() ||
                 this.packetSender.hasInterruptibleInterface() || this.packetSender.hasInputPrompt())
         ) {
-            this.packetSender.closeInterruptibleInterfaces();
+            this.packetSender.closeInterruptibleInterfaces(true);
         }
     }
 
@@ -908,10 +939,22 @@ export class Player extends Mobile {
         return this.packetSender.isBusyModal();
     }
 
+    private mainInterfaceAllowsGameplay(groupId: number): boolean {
+        const { CustomInterfaceRegistry } = require("../../../interfaces/CustomInterfaceRegistry") as typeof import("../../../interfaces/CustomInterfaceRegistry");
+        return CustomInterfaceRegistry.get(groupId)?.lifecycle?.blocksGameplay === false;
+    }
+
+    /** Whether a main modal, dialogue or side modal is blocking gameplay. */
+    hasBlockingInterface(): boolean {
+        const groupId = this.getInterfaceId();
+        if (this.dialogueManager.isActive()) return true;
+        if (groupId <= 0) return this.packetSender.hasInterruptibleInterface();
+        if (!this.mainInterfaceAllowsGameplay(groupId)) return true;
+        return this.packetSender.hasModalInterface(groupId);
+    }
+
     busy(): boolean {
-        if (this.interfaceId > 0) {
-            return true;
-        }
+        if (this.interfaceId > 0 && !this.mainInterfaceAllowsGameplay(this.interfaceId)) return true;
         if (this.getHitpoints() <= 0) {
             return true;
         }

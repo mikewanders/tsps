@@ -1,3 +1,5 @@
+import { getModelGearTextures, updateGearVisuals } from "../../custom/items/GearVisualRuntime";
+import { isGearTextureId } from "../../custom/items/GearVisualRegistry";
 import { playerInterpolation } from "./PlayerInterpolation";
 import { applyInterpolatedFrames, interpolationFrame, interpolationKey, type ActorInterpolation } from "../../rs/model/seq/FrameInterpolation";
 import { vec2 } from "gl-matrix";
@@ -8,7 +10,7 @@ import { PlayerAppearance } from "../../rs/config/player/PlayerAppearance";
 import { Model } from "../../rs/model/Model";
 import { ModelData } from "../../rs/model/ModelData";
 import { clamp } from "../../common/utils/MathUtil";
-import { isLowEndDevice } from "../../common/utils/DeviceUtil";
+import { getPerformancePolicy } from "../../game/performance/PerformancePolicy";
 import { ActorAnimationClip } from "../../game/actor/ActorAnimation";
 import type { PlayerAnimKey } from "../../game/ecs/PlayerEcs";
 import { resolveHeightSamplePlaneForLocal } from "../../game/scene/PlaneResolver";
@@ -24,10 +26,6 @@ import type { WebGLOsrsRenderer } from "../WebGLOsrsRenderer";
  * assembled by WebGLOsrsClientRenderer (dynamic or pre-baked).
  */
 const PLAYER_INTERACT_BASE = 0x8000;
-// Low-end devices freeze idle bystanders in the default pose much sooner (crowds like Edgeville).
-const UNANIMATED_PLAYER_COUNT = isLowEndDevice ? 25 : 200;
-// Low-end devices draw only the nearest players per map square (self and combat target always kept).
-const LOW_END_MAX_PLAYERS_PER_MAP = 32;
 
 export function shouldUseUnanimatedIdlePlayer(
     activePlayerCount: number,
@@ -38,7 +36,7 @@ export function shouldUseUnanimatedIdlePlayer(
     idleSeqId: number,
 ): boolean {
     return (
-        activePlayerCount > UNANIMATED_PLAYER_COUNT &&
+        activePlayerCount > getPerformancePolicy().unanimatedPlayerCount &&
         lowPriority &&
         !moving &&
         !actionActive &&
@@ -384,7 +382,7 @@ export class PlayerRenderer {
                     const texLoader = mv.textureLoader;
                     for (let i = 0; i < rec.baseModel.faceCount; i++) {
                         const tid = rec.baseModel.faceTextures[i];
-                        if (tid !== -1 && texLoader.isSd?.(tid)) used.add(tid);
+                        if (tid !== -1 && !isGearTextureId(tid) && texLoader.isSd?.(tid)) used.add(tid);
                     }
                 }
                 if (used.size > 0) {
@@ -402,6 +400,7 @@ export class PlayerRenderer {
             } catch {}
 
             this.appearanceBaseCache.set(key, rec);
+            while(this.appearanceBaseCache.size>256)this.appearanceBaseCache.delete(this.appearanceBaseCache.keys().next().value!);
             return rec;
         } catch {
             return undefined;
@@ -438,6 +437,7 @@ export class PlayerRenderer {
             appearance.headIcons,
             appearance.npcTransformationId,
             true,
+            appearance.visualClockKey,
         );
     }
 
@@ -2737,6 +2737,7 @@ export class PlayerRenderer {
 
                 const baseRec = this.ensureBaseForAppearance(group.appearance);
                 if (!baseRec) continue;
+                const gearTextures = getModelGearTextures(baseRec.baseModel.faceTextures);
 
                 slots.length = 0;
                 let batchSource: (typeof group.instances)[number] | undefined;
@@ -2784,6 +2785,7 @@ export class PlayerRenderer {
                               group.interpolation,
                           );
                     if ((counts.countAlpha | 0) > 0) {
+                        updateGearVisuals(r, r.osrsClient.textureLoader, gearTextures);
                         const playerDraw = gpuGeometry?.alpha
                             ? r
                                   .configureDrawCall(gpuGeometry.alpha.drawCall)
@@ -2828,6 +2830,7 @@ export class PlayerRenderer {
                     );
 
                     if ((counts.countAlpha | 0) <= 0) continue;
+                    updateGearVisuals(r, r.osrsClient.textureLoader, gearTextures);
 
                     // Per-player WorldView: apply deck height + bobbing transform
                     const wvIdAlpha = playerEcsAlpha?.getWorldViewId?.(inst.pid) ?? -1;
@@ -2944,7 +2947,8 @@ export class PlayerRenderer {
             out.push(pid | 0);
         }
 
-        if (isLowEndDevice && out.length > LOW_END_MAX_PLAYERS_PER_MAP) {
+        const maxPlayersPerMap = getPerformancePolicy().maxPlayersPerMap;
+        if (Number.isFinite(maxPlayersPerMap) && out.length > maxPlayersPerMap) {
             const osrs = this.renderer.osrsClient;
             const selfPid = osrs.playerEcs.getIndexForServerId(osrs.controlledPlayerServerId);
             const targetPid = this.renderer.getCombatTargetPlayerEcsIndex() ?? -1;
@@ -2957,7 +2961,7 @@ export class PlayerRenderer {
                 return dx * dx + dy * dy;
             };
             out.sort((a, b) => dist(a) - dist(b));
-            out.length = LOW_END_MAX_PLAYERS_PER_MAP;
+            out.length = maxPlayersPerMap;
         }
 
         this.frameRenderPlayersByMap.set(key, out);

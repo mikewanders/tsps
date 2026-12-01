@@ -43,6 +43,7 @@ const browserHostInterfaces = JSON.parse(
     execFileSync(process.execPath, [path.join(appRoot, "node_modules/tsx/dist/cli.mjs"), "scripts/browser-host-interface-definitions.ts"], {
         cwd: path.resolve(appRoot, "../server"),
         encoding: "utf8",
+        maxBuffer: 16 * 1024 * 1024,
     }),
 );
 for (const definition of browserHostInterfaces) {
@@ -63,7 +64,7 @@ module.exports = {
     },
     webpack: {
         configure: (webpackConfig) => {
-            // Share only the pure collision/motion helper and the blighted item rule with the server plugins.
+            // Share the pure geometry and item rules with the server plugins.
             const motionPath = path.resolve(appRoot, "../server/plugins/world/ContinuousMotion.FreeMovement.js");
             const blightedItemsPath = path.resolve(appRoot, "../server/plugins/items/BlightedItems.js");
             const foodDataPath = path.resolve(appRoot, "../server/plugins/items/data/food.json");
@@ -112,7 +113,9 @@ module.exports = {
                             loader.includes("babel-loader") &&
                             oneOfRule.include === paths.appSrc
                         ) {
-                            oneOfRule.exclude = /node_modules/;
+                            // The shared editor planners are also CommonJS so Node agent tools
+                            // can use the same source. App Babel helpers would turn them into ESM.
+                            oneOfRule.exclude = [/node_modules/, /[\\/]game[\\/]plugins[\\/]editmode[\\/]generation[\\/].*\.js$/];
                         }
                     }
                     rule.oneOf.unshift(glslLoader);

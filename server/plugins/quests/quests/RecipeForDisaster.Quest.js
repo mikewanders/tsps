@@ -1180,6 +1180,16 @@ module.exports = function registerRecipeForDisasterQuest(api) {
       || (event.usedItemId === second && event.usedWithItemId === first);
   }
 
+  /**
+   * "recipe-for-disaster:breadcrumbs" { player, available }: whether a knife on bread can make
+   * breadcrumbs, which only Pirate Pete's fishcake needs. Below Ice Mountain's steak sandwich
+   * shares the knife and bread and only offers the choice while this is true (rsprox 1636, mid-way
+   * through Pirate Pete, gets the make menu; local 1001343, with no Recipe for Disaster, doesn't).
+   */
+  function handleBreadcrumbsQuery(request) {
+    if (stage(request.player) >= STAGE_OPENING_COMPLETE && !hasFlag(request.player, 4)) request.available = true;
+  }
+
   function handlePirateFoodItems(event) {
     const { player } = event;
     if (stage(player) < STAGE_OPENING_COMPLETE || hasFlag(player, 4)) return;
@@ -2382,6 +2392,34 @@ module.exports = function registerRecipeForDisasterQuest(api) {
     return fill(steps);
   }
 
+  /**
+   * The barmaid's answer to "What can you tell me about dwarves and ale?", from her Golden Nectar talk's "again"
+   * variant.
+   */
+  function startDwarvesTalk(player, npcId) {
+    const { startTranscript } = require("../QuestRuntime");
+    const first = dwarfNpcVariant(player, npcId);
+    const variant = first.endsWith("-again") ? first : `${first}-again`;
+    const speaker = api.core.NpcDefinition.forId(npcId)?.getName?.();
+    return startTranscript(api, player, npcId, DWARF_PAGE, variant, (steps) => {
+      const filled = fillDwarfBartenderJump(steps, npcId, variant, speaker);
+      const menu = filled?.find((step) => step?.type === "choice");
+      return menu?.options?.find((option) => option.text === "What can you tell me about dwarves and ale?")?.steps ?? null;
+    });
+  }
+
+  /**
+   * Whether the barmaid's Talk-to is the Golden Nectar talk: Alfred Grimhand's Barcrawl then adds its option to that
+   * menu, as the Wiki's Barcrawl transcript shows the two together. Once the Mountain Dwarf is freed the barmaids
+   * still offer "What can you tell me about dwarves and ale?" (rsprox 3241, 1636); `again` plays the talk's "again"
+   * variant for the Barcrawl's menu.
+   */
+  function answerDwarfTalk(query) {
+    if (!DWARF_NPCS.has(query.npcId) || stage(query.player) < STAGE_OPENING_COMPLETE) return;
+    if (!hasFlag(query.player, 1)) query.applies = true;
+    else query.again = () => startDwarvesTalk(query.player, query.npcId);
+  }
+
   function handleDwarfNpc(event) {
     const { player, npcId } = event;
     if (!DWARF_NPCS.has(npcId) || stage(player) < STAGE_OPENING_COMPLETE || hasFlag(player, 1)) return false;
@@ -2964,7 +3002,8 @@ module.exports = function registerRecipeForDisasterQuest(api) {
     const { player, objectId } = event;
     const { ObjectIdentifiers } = api.core;
     if (![ObjectIdentifiers.AWOWOGEI, ObjectIdentifiers.AWOWOGEI_2, ObjectIdentifiers.AWOWOGEI_3].includes(objectId)
-      || stage(player) < STAGE_OPENING_COMPLETE || hasFlag(player, 128)) return;
+      || stage(player) < STAGE_OPENING_COMPLETE || hasFlag(player, 128)
+      || !completedQuest(player, "monkey_madness_i")) return;
     const option = event.definition?.getActions?.()?.[event.clickType - 1];
     if (option !== "Talk-to" && option !== "Inspect") return;
     event.handled = true;
@@ -3852,6 +3891,7 @@ module.exports = function registerRecipeForDisasterQuest(api) {
   api.persistAttribute(FINAL_FIGHT_ATTRIBUTE);
   api.persistAttribute(FINAL_BOSS_DEFEATED_ATTRIBUTE);
   quest = registerQuest(api, {
+    combatNpcIds: () => [...FINAL_NPCS, NpcIdentifiers.JUBBLY_BIRD, NpcIdentifiers.EVIL_CHICKEN],
     key: QUEST,
     name: "Recipe for Disaster",
     varpId: VARP_RFD,
@@ -3871,6 +3911,7 @@ module.exports = function registerRecipeForDisasterQuest(api) {
   api.onNpcDialogueCondition(answerCondition);
   api.onCustomEvent("npc-dialogue:hook", handleHook);
   api.onCustomEvent("recipe-for-disaster:rescue-status", handleRescueStatusQuery);
+  api.onCustomEvent("recipe-for-disaster:breadcrumbs", handleBreadcrumbsQuery);
   api.onCustomEvent("recipe-for-disaster:complete-rescue", handleCompleteRescue);
   api.onCustomEvent("npc-drops:quest-item", handleAmikQuestItemDrop);
   api.onCustomEvent("npc-dialogue:choice", handlePirateChoice);
@@ -3940,6 +3981,7 @@ module.exports = function registerRecipeForDisasterQuest(api) {
   api.onNpcInteraction("Emily", { "Talk-to": handleDwarfNpc });
   api.onNpcInteraction("Kaylee", { "Talk-to": handleDwarfNpc });
   api.onNpcInteraction("Tina", { "Talk-to": handleDwarfNpc });
+  api.onCustomEvent("recipe-for-disaster:dwarf-talk", answerDwarfTalk);
   api.onNpcInteraction("Rantz", { "Talk-to": handleRantzTalk });
   api.onNpcInteraction(handleOgreBoatTalk);
   api.onNpcRoute(routeOgreBoat);

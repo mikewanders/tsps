@@ -34,14 +34,18 @@
  *
  * Each plays its captured animation, sound and fade, and moves the player (or swaps the loc) on
  * the captured tick. An entry's `message` (with `messageType` "spam" for the filterable channel)
- * (or a list of them, sent in order) is the game message live OSRS sends on a successful crossing, on the move's tick, before it. Ticks in the data count from the player arriving at the loc; the click is
- * handled on the tick after that, as Ladders' climbs are.
+ * (or a list of them, sent in order) is the game message live OSRS sends on a successful crossing, on the move's tick, before it.
+ * `messages` are the captured lines of a crossing, each on its own tick: `{ text, type, afterMove }`, `type`
+ * "spam" for the filterable channel and `afterMove` the ticks from the move (negative: before it; none: on it).
+ * Lines after the move are sent only once the player has landed. Ticks in the data count from the player
+ * arriving at the loc; the click is handled on the tick after that, as Ladders' climbs are.
  *
  * Not members-only: free-to-play ladders are in the data too. On a free-to-play world,
  * FreeToPlay moves anyone who ends up in a members area back to free land.
  */
 const fs = require("fs");
 const path = require("path");
+const { listWarps, warpForObject, warpMenuActions, warpArrival } = require("./MapWarps");
 
 const MINIMAP_STATE_VARBIT = 6719;
 const MINIMAP_OFF = 2;
@@ -181,6 +185,26 @@ function sayCrossed(player, { message, messageType }) {
   }
 }
 
+/** One captured line of a crossing: spam (the chat filter hides it) or a plain game message. */
+function sayLine(player, { text, type }) {
+  if (type === "spam") player.getPacketSender().sendTypedMessage(core.ChatType.SPAM, text);
+  else player.sendMessage(text);
+}
+
+/** The lines after the move, each on its tick; they don't hold the player's movement. */
+function sayAfterMove(player, lines) {
+  const { Task, TaskManager } = core;
+  for (const line of lines) {
+    TaskManager.submit(new (class extends Task {
+      constructor() { super(line.afterMove, player, false); }
+      execute() {
+        if (player.isRegistered()) sayLine(player, line);
+        this.stop();
+      }
+    })());
+  }
+}
+
 /** `soundDelay`: the sound's client delay as captured (synth_sound delay), 0 when not given. */
 function animateAndSound(player, { anim, sound, soundDelay = 0 }) {
   if (anim !== undefined) player.performAnimation(new core.Animation(anim));
@@ -213,12 +237,19 @@ function travel(player, entry, destination, answer = null) {
   });
   if (entry.fade) at(animTick + 1, () => player.getPacketSender().sendVarbit(MINIMAP_STATE_VARBIT, MINIMAP_OFF));
   if (entry.message) at(moveTick, () => sayCrossed(player, entry));
+  const lines = entry.messages ?? [];
+  // Lines up to the move: before it on its tick, none before the click is handled (tick 0).
+  for (const line of lines.filter(({ afterMove = 0 }) => afterMove <= 0)) {
+    at(Math.max(0, moveTick + (line.afterMove ?? 0)), () => sayLine(player, line));
+  }
   at(moveTick, () => {
     const landing = new core.Location(destination[0], destination[1], destination[2]);
     player.moveTo(landing);
-    if (player.getLocation().equals(landing)) pluginApi.emitCustomEvent("loc-teleports:arrived", {
+    if (!player.getLocation().equals(landing)) return;
+    pluginApi.emitCustomEvent("loc-teleports:arrived", {
       player, objectId: entry.id, location: { x: entry.x, y: entry.y, z: entry.z },
     });
+    sayAfterMove(player, lines.filter(({ afterMove = 0 }) => afterMove > 0));
   });
   // With `fadeInTicks`, the player may walk again a tick after the fade back in, before the overlay closes
   // (233/03234.txt: the lift's move on 301, fade in 303, the first run step 304, overlay closed 305).
@@ -508,6 +539,64 @@ function useLoc(event) {
   if (play(event.player, event.object, event.clickType)) event.handled = true;
 }
 
+function sendWarpMenuActions({ player }) {
+  if (!player.getSession?.() || !player.getPacketSender()?.sendContentData) return;
+  const rows = warpMenuActions();
+  // Content packets have a 65,535-byte frame. Publish the list in bounded batches.
+  for (let start = 0; start < Math.max(rows.length, 1); start += 250) {
+    player.getPacketSender().sendContentData("server", [{
+      key: start === 0 ? "mapWarpActions" : "mapWarpActionsAppend",
+      rows: rows.slice(start, start + 250),
+    }]);
+  }
+}
+
+function refreshWarpMenuActions() {
+  for (const player of core.World.getPlayers()) if (player) sendWarpMenuActions({ player });
+}
+
+function onLogin(event) {
+  restoreVarbits(event);
+  sendWarpMenuActions(event);
+}
+
+function resolveWarpMenuActions({ player, object, options }) {
+  if (player.getPrivateArea() || object.getPrivateArea?.()) return;
+  for (let op = 1; op <= 5; op++) {
+    const label = warpForObject(core, object, op)?.actionLabel;
+    if (label) options[op - 1] = label;
+  }
+}
+
+/** Placement-specific editor links run before generic doors, stairs and ladders. */
+function useMapWarp(event) {
+  const { player, object, clickType } = event;
+  if (event.handled || player.getPrivateArea() || object.getPrivateArea?.()) return;
+  const location = object.getLocation();
+  const from = [location.getX(), location.getY(), location.getZ()];
+  const warp = warpForObject(core, object, clickType);
+  if (!warp) return;
+  event.handled = true;
+  const vanilla = entryFor(object, clickType);
+  const entry = { id: warp.id, x: from[0], y: from[1], z: from[2], tick: 2, ...vanilla };
+  const gate = failedGate(player, entry);
+  if (gate) return refuse(player, gate.refuse);
+  const start = player.getLocation().clone();
+  const cross = (destination) => {
+    if (!player.getLocation().equals(start) || player.getPrivateArea()) return;
+    const arrival = warpArrival(core, destination, from);
+    if (!arrival) return player.sendMessage("There is no clear arrival tile beside that object.");
+    const landing = new core.Location(...arrival);
+    if (!core.TeleportHandler.destinationAllowed(player, landing)) return;
+    if (entry.warn && !warningOff(player, entry.warn.varbit)) warn(player, object, entry, arrival);
+    else if (entry.ask) ask(player, object, entry, arrival);
+    else travel(player, entry, arrival);
+  };
+  if (warp.destinations.length === 1) cross(warp.destinations[0]);
+  else pluginApi.sendMultiChatboxPrompt(player, "Where would you like to go?",
+    ...warp.destinations.flatMap((destination) => [destination.label, () => cross(destination)]));
+}
+
 /** Ladders' "does anyone own this ladder?": captured ladders and staircases answer it. */
 function claimLadder(request) {
   if (request.handled) return;
@@ -541,13 +630,17 @@ module.exports = {
     entries = loadEntries();
     swaps = loadSwaps();
     toggles = loadToggles();
+    listWarps();
     api.persistAttribute(TIED_ATTRIBUTE);
     api.persistAttribute(WARNINGS_OFF_ATTRIBUTE);
     api.persistAttribute(TOGGLED_ATTRIBUTE);
-    api.onPlayerLogin(restoreVarbits);
+    api.onPlayerLogin(onLogin);
     api.onObjectInteraction(useLoc);
+    api.onBeforeObjectInteraction(useMapWarp);
     api.onObjectRoute(routeToLoc);
     api.onItemOnObject(useItemOnLoc);
+    api.onCustomEvent("map-warps:changed", refreshWarpMenuActions);
+    api.onCustomEvent("object:menu-options", resolveWarpMenuActions);
     api.onCustomEvent("ladders:climb", claimLadder);
     api.onCustomEvent("loc-teleports:captured", answerCaptured);
     api.onCustomEvent("door:toggle", claimDoorToggle);

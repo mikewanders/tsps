@@ -12,6 +12,7 @@ const Monsters = require("./Monsters.Gauntlet");
 
 // Instances sit at tile 8192+ (TemplatedInstanceArea); a player saved there was in a run.
 
+const ECHO_ONLY = "There is only the echo hunllef in this Gauntlet. It awaits you.";
 const EXIT_TEXT = "Are you sure you wish to exit the Gauntlet? All of your progress will be lost and you will start again upon re-entering.";
 
 function runIn(player) {
@@ -25,6 +26,11 @@ function lightNode(event) {
   const { player, object } = event;
   const run = runIn(player);
   if (!run) return false;
+  // The Echo is the start and boss rooms only (Wiki: Corrupted Hunllef (Echo)).
+  if (run.echo) {
+    player.sendMessage(ECHO_ONLY);
+    return true;
+  }
   const sceptre = Run.items()[run.mode].sceptre;
   if (!player.getEquipment().contains(sceptre) && !player.getInventory().contains(sceptre)) {
     Shared.statement(player, "You need something to light the nodes with.");
@@ -175,6 +181,7 @@ function hitHunllef(event) {
 function hunllefDied(event) {
   const fight = event.npc?.__gauntletHunllef;
   if (!fight || fight.run.stage !== "boss") return;
+  if (fight.run.echo) return require("./Echo.Gauntlet").died(event, fight);
   fight.stop();
   Shared.later(fight.run, 2, () => fight.run.end("completed"));
 }
@@ -200,12 +207,18 @@ function blockTeleports(event) {
  */
 function recoverOnLogin({ player }) {
   Run.sendCompletionVarp(player);
-  if (require("./Echo.Gauntlet").recover(player)) return;
+  if (require("./Equipment.Gauntlet").recover(player)) return;
   if (!player.getAttribute(Run.ATTR_RUN) || Run.runOf(player)) return;
   player.setAttribute(Run.ATTR_RUN, null);
   Shared.clearItems(player);
   player.moveTo(Shared.loc(Shared.LOBBY));
   player.sendMessage("Your Gauntlet run is no longer available. You have been returned to the lobby.");
+}
+
+/** Entry fades happen in the lobby, before Map.postLeave can own disconnect cleanup. */
+function logout({ player }) {
+  const run = Run.runOf(player);
+  if (run && !run.echo) run.end("logout", { fade: false });
 }
 
 module.exports = function registerGauntletRun(api) {
@@ -230,4 +243,6 @@ module.exports = function registerGauntletRun(api) {
   api.onNpcHitModify(hitHunllef);
   api.onNpcDeath(hunllefDied);
   api.onPlayerLogin(recoverOnLogin);
+  api.onPlayerLogout(logout);
+  api.onPlayerDisconnect(logout);
 };

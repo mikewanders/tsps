@@ -4,7 +4,8 @@ import { CacheIndex } from "../../rs/cache/CacheIndex";
 import { CacheSystem } from "../../rs/cache/CacheSystem";
 import { BitmapFont } from "../../rs/font/BitmapFont";
 import { ClientState } from "../../game/ClientState";
-import { getCanvasCssSize, isLowEndDevice, isTouchDevice } from "../../common/utils/DeviceUtil";
+import { getCanvasCssSize, isTouchDevice } from "../../common/utils/DeviceUtil";
+import { getPerformancePolicy } from "../../game/performance/PerformancePolicy";
 import { mobileHudScale } from "../../game/widgets/MobileHudLayout";
 import { getUiScale } from "../UiScale";
 import { FONT_BOLD_12, FONT_VERDANA_13 } from "../fonts";
@@ -490,6 +491,22 @@ export class WidgetsOverlay implements Overlay {
         );
     }
 
+    private lastHoverVisualWidgets: WidgetNode[] = [];
+
+    private invalidateHoverVisuals(widgetManager: WidgetManager): void {
+        const target = (this.glRenderer?.canvas as any)?.__clicks?.getHoverTarget?.();
+        const widget = typeof target?.widgetUid === 'number' ? widgetManager.getWidgetByUid(target.widgetUid) : undefined;
+        const owner = typeof widget?.hoverOwnerUid === 'number' ? widgetManager.getWidgetByUid(widget.hoverOwnerUid) : undefined;
+        const next = [widget, owner].filter((entry): entry is WidgetNode => !!entry);
+        if (next.length === this.lastHoverVisualWidgets.length && next.every((entry, i) => entry === this.lastHoverVisualWidgets[i])) return;
+        for (const entry of new Set([...this.lastHoverVisualWidgets, ...next])) {
+            if (entry.mouseOverColor !== undefined || entry.mouseOverColor2 !== undefined || entry.text2) {
+                widgetManager.invalidateWidgetRender(entry, 'widget-hover');
+            }
+        }
+        this.lastHoverVisualWidgets = next;
+    }
+
     private getWidgetDirtyRect(widget: any): DirtyRect | undefined {
         const x = Number(widget?._absX);
         const y = Number(widget?._absY);
@@ -579,12 +596,13 @@ export class WidgetsOverlay implements Overlay {
     private lastDrawMouse = -1;
 
     private getOverlayRenderSize(): { width: number; height: number } {
-        // Low-end: clientWidth/getBoundingClientRect force layout every frame; the host
-        // size only changes on resize, so re-read at most twice a second.
-        if (isLowEndDevice) {
+        // Low/Medium can cache the measured size: clientWidth/getBoundingClientRect force
+        // layout every frame, and the host size only changes on resize.
+        const cacheMs = getPerformancePolicy().hudSizeCacheMs;
+        if (cacheMs > 0) {
             const now = performance.now();
             const c = this.sizeCache;
-            if (c && c.w === this.app.width && c.h === this.app.height && now - c.at < 500) return c.size;
+            if (c && c.w === this.app.width && c.h === this.app.height && now - c.at < cacheMs) return c.size;
             const size = this.computeOverlayRenderSize();
             this.sizeCache = { w: this.app.width, h: this.app.height, at: now, size };
             return size;
@@ -833,14 +851,15 @@ export class WidgetsOverlay implements Overlay {
             return;
         }
 
-        // Low-end: cap HUD redraws at ~25/s, while frame-synchronized input still
-        // reaches the persistent targets on every frame.
-        if (isLowEndDevice) {
+        // Low/Medium can cap HUD redraws, while frame-synchronized input still reaches the
+        // persistent targets on every frame.
+        const hudMaxHz = getPerformancePolicy().hudMaxHz;
+        if (hudMaxHz > 0) {
             const now = performance.now();
             const im: any = this.ctx.getGameContext?.()?.osrsClient?.inputManager;
             const mouse = im ? ((im.mouseX | 0) << 16) | (im.mouseY | 0) : 0;
             const urgent = (this.app.gl.canvas as any)?.__ui?.menu?.open || mouse !== this.lastDrawMouse;
-            if (!urgent && this.hasPresentedFrame && now - this.lastDrawAt < 40) {
+            if (!urgent && this.hasPresentedFrame && now - this.lastDrawAt < 1000 / hudMaxHz) {
                 processWidgetUiInput(this.glRenderer, im);
                 return;
             }
@@ -903,6 +922,7 @@ export class WidgetsOverlay implements Overlay {
                     widgetManager.updateMinimap();
                 }
 
+                this.invalidateHoverVisuals(widgetManager);
                 // Rebuilt widgets only need a redraw if they came out different.
                 widgetManager.flushChildRebuilds?.();
                 // Check if any root widget region needs redraw

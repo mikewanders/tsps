@@ -151,6 +151,12 @@ export class NPC extends Mobile {
     /** A tile to turn to this tick (OSRS npc face coord), sent with the NPC's update and cleared after it. */
     private faceTileState: { x: number; y: number } | null = null;
     /**
+     * A held facing (OSRS npc face angle), sent with every update while set so a viewer who
+     * comes into range gets it too. The only way to turn an NPC whose turn speed is 0: the client
+     * draws one at angle 0 when it is added.
+     */
+    private faceAngleState: { angle: number; instant: boolean } | null = null;
+    /**
      * Body-model overrides (OSRS npc model customisation): slot -> replacement model id. Sent
      * with every update while set, so late viewers see it too; an empty list is a reset and
      * keeps being sent for a few ticks before the field clears.
@@ -241,6 +247,16 @@ export class NPC extends Mobile {
     /** OSRS's "full" entity collision: players wait instead of stepping onto this NPC (the Agility Pyramid's moving blocks). */
     public static readonly BLOCKS_PLAYERS_FLAG = "movement:blocks-players";
     public static readonly BLOCKS_PROJECTILES_FLAG = "combat:blocks-projectiles";
+    /**
+     * An NPC that carries on with what it was doing while spoken to: it neither stops walking nor
+     * turns to the player (live's drunk Skippy keeps wandering his beach mid-conversation).
+     */
+    public static readonly IGNORES_CONVERSATION_FLAG = "interaction:ignores-conversation";
+    /**
+     * An NPC held as soon as a talk with it opens, not only from its first line: a wandering quest
+     * NPC would walk off while the player speaks first.
+     */
+    public static readonly HELD_WHEN_SPOKEN_TO_FLAG = "interaction:held-when-spoken-to";
 
     public canWalkThroughNPCs(): boolean {
         if (this.pet || this.hasFlag(NPC.WALK_THROUGH_ENTITIES_FLAG)) {
@@ -282,13 +298,14 @@ export class NPC extends Mobile {
      * An NPC talking to a player stands still while the conversation lasts (live, and LostCity's
      * chatnpc setting npc mode playerfaceclose): from its first line of the chat it takes no step,
      * pausing any walk it had queued, until the dialogue closes or the player is more than a tile
-     * away. The player's own opening line does not hold it, so it may finish a step first.
+     * away. The player's own opening line does not hold it, so it may finish a step first, unless
+     * it has HELD_WHEN_SPOKEN_TO_FLAG.
      */
     private updateDialogueHold(): boolean {
         const target = this.getInteractingMobile();
         const player = target?.isPlayer?.() ? target.getAsPlayer() : null;
         const dialogue = player?.getDialogueManager?.();
-        if (!player || !dialogue?.isActive()) {
+        if (!player || !dialogue?.isActive() || this.hasFlag(NPC.IGNORES_CONVERSATION_FLAG)) {
             this.heldByDialogue = null;
             return false;
         }
@@ -304,12 +321,14 @@ export class NPC extends Mobile {
             // a monster or pet that happens to face a player reading someone else's line.
             const current: any = dialogue.getCurrent();
             const speaker = typeof current?.getNpcId === "function" ? current.getNpcId() : null;
+            const addressed = player.getInteractingMobile?.() === this;
             const speaking = speaker !== null && (
-                player.getInteractingMobile?.() === this
+                addressed
                 || speaker === this.getId()
                 || speaker === this.getNpcTransformationId()
                 || speaker === this.getContentId(player));
-            this.heldByDialogue = speaking ? player : null;
+            const held = speaking || (addressed && this.hasFlag(NPC.HELD_WHEN_SPOKEN_TO_FLAG));
+            this.heldByDialogue = held ? player : null;
         }
         return this.heldByDialogue !== null;
     }
@@ -1114,6 +1133,21 @@ export class NPC extends Mobile {
         return this.faceTileState;
     }
 
+    /**
+     * Holds the NPC at an angle (0 south, 512 west, 1024 north, 1536 east) on every viewer's
+     * client (OSRS npc face angle); instant snaps to it instead of turning. Null stops sending it.
+     * It is resent every tick while held, so it is for NPCs that stand still (it would override
+     * walking and interaction facing).
+     */
+    public setFaceAngle(angle: number | null, instant = true): NPC {
+        this.faceAngleState = angle === null ? null : { angle: angle & 2047, instant };
+        return this;
+    }
+
+    public getFaceAngle(): { angle: number; instant: boolean } | null {
+        return this.faceAngleState;
+    }
+
     public resetUpdating() {
         super.resetUpdating();
         this.exactMoveState = null;
@@ -1139,9 +1173,11 @@ export class NPC extends Mobile {
     }
 
     public clone(): NPC {
-        const npc = NPC.create(this.getId(), this.getSpawnPosition());
+        // Its own form, not a transformation it wears now (a corpse still lying where it died).
+        const npc = NPC.create(this.id, this.getSpawnPosition());
         npc.setFace(this.getFace());
         npc.getMovementCoordinator().setRadius(this.getMovementCoordinator().getRadius());
+        npc.getMovementCoordinator().setLeashRadius(this.getMovementCoordinator().getLeashRadius());
         // A respawn clone must keep its scope, or it leaks to every player.
         if (this.getOwner?.()) npc.setOwner(this.getOwner());
         if (this.isOwnerOnly?.()) npc.setOwnerOnly(true);

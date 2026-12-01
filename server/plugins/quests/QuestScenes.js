@@ -16,7 +16,8 @@
  *
  * Instance scenes play in a copy of the map, as live's rebuild_region does: pass
  * `{ instance: { sourceChunk: [chunkX, chunkY], size }, at, exit }` to `open`. The copy takes
- * `size` x `size` chunks of every plane, unturned, from the source chunk (with `fill: true`, every ground
+ * `size` x `size` chunks of every plane (`size: [width, height]` for a block that isn't square), unturned,
+ * from the source chunk (with `fill: true`, every ground
  * chunk is a copy of the source chunk itself, and tiles count on from it); the player is moved to
  * `at`. Everything stays in source coordinates: tiles given as `[x, y, z]` arrays to `actor`,
  * `loc`, `face`, `camera`, `place` and `walk` are translated into the copy, while a `Location`
@@ -48,6 +49,52 @@ const TOPLEVEL = 161;
 const COMBAT_TAB = [76, 593];
 const MAGIC_TAB = 82;
 const TABS = [[77, 320], [78, 629], [79, 149], [80, 387], [81, 541], [87, 116], [88, 216]];
+
+/**
+ * cutscene_status and the gravestone marker, with NPC and ground item menus hidden while it is on.
+ * Live toggles hidenpcops, hidelocops and hideobjops with cutscene_status in the same tick
+ * (capture facts in the PR); loc ops remain a separate change.
+ */
+function cinematicState(player, on) {
+  const cinematic = on ? 1 : 0;
+  player.getPacketSender().sendVarbit(CUTSCENE_STATUS_VARBIT, cinematic);
+  player.getPacketSender().sendVarbit(GRAVESTONE_TLI_HIDE_VARBIT, cinematic);
+  player.getPacketSender().sendHideNpcOps(cinematic === 1);
+  player.getPacketSender().sendHideObjOps(cinematic === 1);
+}
+
+/** The side tabs a captured cutscene closes as it starts: combat, stats, journal, inventory, worn, prayer, magic, settings, emotes. */
+function hideSideTabs(player) {
+  const sender = player.getPacketSender();
+  for (const slot of [COMBAT_TAB[0], MAGIC_TAB, ...TABS.map(([tab]) => tab)]) sender.closeSubInterface((TOPLEVEL << 16) | slot);
+}
+
+/**
+ * Every side tab goes back, as live reopens them all (Goblin Diplomacy capture ticks 216, 288), each with its login
+ * setup: the client drops a closed tab's op events, so without it the inventory's item options did nothing until a relog
+ * (see Scenes.ValeTotems). The login gameframe mounts them as raw packets, so the sender cannot say which were up.
+ */
+function restoreSideTabs(player) {
+  const sender = player.getPacketSender();
+  const spellbook = player.getSpellbook().getInterfaceId();
+  sender.sendTabInterface(0, COMBAT_TAB[1]).sendGameframeTabSetup(COMBAT_TAB[1]);
+  sender.sendTabInterface(6, spellbook).sendGameframeTabSetup(spellbook);
+  for (const [slot, group] of TABS) sender.sendTabInterface(slot, group).sendGameframeTabSetup(group);
+  player.getInventory().refreshItems();
+  player.getEquipment().refreshItems();
+}
+
+/**
+ * The client side of a cutscene for a quest that runs its own scene areas (Below Ice Mountain):
+ * cutscene_status, the minimap, hidden menus and the side tabs, on as the scene starts and off as
+ * it ends, the way createQuestScenes' `cutscene` scenes do.
+ */
+function setCutsceneInterface(player, on) {
+  player.getPacketSender().sendVarbit(MINIMAP_STATE_VARBIT, on ? MINIMAP_OFF : 0);
+  cinematicState(player, on);
+  if (on) hideSideTabs(player);
+  else restoreSideTabs(player);
+}
 
 function createQuestScenes(api, { onEnd, recoveryAttribute } = {}) {
   const {
@@ -106,7 +153,7 @@ function createQuestScenes(api, { onEnd, recoveryAttribute } = {}) {
   // Built on first use, so a factory whose core has no instances (a test's stub) still works.
   const instanceScene = () => QuestInstanceScene ??= class extends sceneRules(TemplatedInstanceArea) {
     constructor(owner, bounds, { sourceChunk: [chunkX, chunkY] = [0, 0], size, fill = false, layout = null }) {
-      super(...(layout ? layout.size : [size, size]));
+      super(...(layout ? layout.size : Array.isArray(size) ? size : [size, size]));
       this.owner = owner;
       this.bounds = bounds;
       this.sourceX = chunkX * 8;
@@ -129,6 +176,14 @@ function createQuestScenes(api, { onEnd, recoveryAttribute } = {}) {
         // sea around a view (The Corsair Curse's telescope). Tiles still count on from the source chunk.
         for (let x = 0; x < size; x++) for (let y = 0; y < size; y++) {
           this.setChunk(0, x, y, { sourceChunkX: chunkX, sourceChunkY: chunkY, sourcePlane: 0, rotation: 0 });
+        }
+        return;
+      }
+      if (Array.isArray(size)) {
+        // A block that isn't square (a Temple Trekking event): chunk by chunk.
+        const [width, height] = size;
+        for (let z = 0; z < PLANES; z++) for (let x = 0; x < width; x++) for (let y = 0; y < height; y++) {
+          this.setChunk(z, x, y, { sourceChunkX: chunkX + x, sourceChunkY: chunkY + y, sourcePlane: z, rotation: 0 });
         }
         return;
       }
@@ -221,12 +276,13 @@ function createQuestScenes(api, { onEnd, recoveryAttribute } = {}) {
 
   /**
    * `cycles` is how long script 948 takes (client cycles); most captured scenes take 50. `alpha` is
-   * the darkness faded to or from: 255 black, less for a scene that only dims.
+   * the darkness faded to or from: 255 black, less for a scene that only dims. `colour` is the RGB
+   * faded to or from (Temple Trekking fades through a swamp green).
    */
-  function fade(player, out, cycles = FADE_CYCLES, alpha = 255) {
+  function fade(player, out, cycles = FADE_CYCLES, alpha = 255, colour = 0) {
     const sender = player.getPacketSender();
     const mount = sender.mountSubInterface(FADE_UID, FADE_INTERFACE, 1, {
-      postScripts: [{ scriptId: FADE_SCRIPT, args: out ? [0, alpha, 0, 0, cycles] : [0, 0, 0, alpha, cycles] }],
+      postScripts: [{ scriptId: FADE_SCRIPT, args: out ? [colour, alpha, colour, 0, cycles] : [colour, 0, colour, alpha, cycles] }],
     });
     if (!out) TaskManager.submit(new CountdownTask(player, 3, () => sender.closeSubInterfaceMount(mount)));
   }
@@ -240,37 +296,11 @@ function createQuestScenes(api, { onEnd, recoveryAttribute } = {}) {
     player.getMovementQueue().reset().setBlockMovement(active);
     player.setUntargetable(active && cutscene);
     player.getPacketSender().sendVarbit(MINIMAP_STATE_VARBIT, active ? MINIMAP_OFF : 0);
-    if (cutscene || !active) {
-      const cinematic = active && cutscene ? 1 : 0;
-      player.getPacketSender().sendVarbit(CUTSCENE_STATUS_VARBIT, cinematic);
-      player.getPacketSender().sendVarbit(GRAVESTONE_TLI_HIDE_VARBIT, cinematic);
-      // Live toggles hidenpcops, hidelocops and hideobjops with cutscene_status in the same tick
-      // (capture facts in the PR); loc ops remain a separate change.
-      player.getPacketSender().sendHideNpcOps(cinematic === 1);
-      player.getPacketSender().sendHideObjOps(cinematic === 1);
-    }
+    if (cutscene || !active) cinematicState(player, active && cutscene);
   }
 
-  /** The side tabs a captured cutscene closes as it starts: combat, stats, journal, inventory, worn, prayer, magic, settings, emotes. */
-  function hideTabs(player) {
-    const sender = player.getPacketSender();
-    for (const slot of [COMBAT_TAB[0], MAGIC_TAB, ...TABS.map(([tab]) => tab)]) sender.closeSubInterface((TOPLEVEL << 16) | slot);
-  }
-
-  /**
-   * Every side tab goes back, as live reopens them all (Goblin Diplomacy capture ticks 216, 288), each with its login
-   * setup: the client drops a closed tab's op events, so without it the inventory's item options did nothing until a relog
-   * (see Scenes.ValeTotems). The login gameframe mounts them as raw packets, so the sender cannot say which were up.
-   */
-  function restoreTabs(player) {
-    const sender = player.getPacketSender();
-    const spellbook = player.getSpellbook().getInterfaceId();
-    sender.sendTabInterface(0, COMBAT_TAB[1]).sendGameframeTabSetup(COMBAT_TAB[1]);
-    sender.sendTabInterface(6, spellbook).sendGameframeTabSetup(spellbook);
-    for (const [slot, group] of TABS) sender.sendTabInterface(slot, group).sendGameframeTabSetup(group);
-    player.getInventory().refreshItems();
-    player.getEquipment().refreshItems();
-  }
+  const hideTabs = hideSideTabs;
+  const restoreTabs = restoreSideTabs;
 
   /** An empty chatbox the player cannot continue: the capture's held moments. */
   function hold(player) {
@@ -439,4 +469,4 @@ function createQuestScenes(api, { onEnd, recoveryAttribute } = {}) {
   };
 }
 
-module.exports = { createQuestScenes, CAMERA_RATES };
+module.exports = { createQuestScenes, CAMERA_RATES, setCutsceneInterface, hideSideTabs, restoreSideTabs };

@@ -1,3 +1,4 @@
+const { editorGenerationPath } = require("../../world/EditorGeneration");
 const fs = require("fs");
 const path = require("path");
 const geometry = require("./EditGeometry.AgentMcp");
@@ -20,33 +21,36 @@ const NAME = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 const MAX_PIECES = 4000;
 const ROLES = ["wall", "corner", "post", "diagonal", "door", "gate", "floor", "roof", "window"];
 
+// Overridable for tests. Kept out of nodemon's watch (server/nodemon.json): a capture
+// must not restart the server under its players.
+const stylesFile = () =>
+  process.env.AGENT_MCP_STYLES_FILE ?? path.resolve(__dirname, "../data/edit-styles.json");
+const readStyleOverrides = () => {
+  try {
+    return JSON.parse(fs.readFileSync(stylesFile(), "utf8"));
+  } catch (error) {
+    if (error?.code === "ENOENT") return {};
+    throw error;
+  }
+};
+
+const readStyles = () => process.env.AGENT_MCP_STYLES_FILE !== undefined ? readStyleOverrides() : {
+  ...JSON.parse(fs.readFileSync(editorGenerationPath("buildings/data/edit-styles.json"), "utf8")),
+  ...readStyleOverrides(),
+};
+
+const { styleNamed, diagonalJoinOf, planWall } = require(editorGenerationPath("buildings/Styles")).createStylePlanner(readStyles, sizeOf);
+
 module.exports = function registerEditStyleTools(ctx, { build, terrain, objectsIn }) {
   const { core, tool, z } = ctx;
   const { ObjectDefinition } = core;
 
-  // Overridable for tests. Kept out of nodemon's watch (server/nodemon.json): a capture
-  // must not restart the server under its players.
-  const stylesFile = () =>
-    process.env.AGENT_MCP_STYLES_FILE ?? path.resolve(__dirname, "..", "data", "edit-styles.json");
-  const readStyles = () => {
-    try {
-      return JSON.parse(fs.readFileSync(stylesFile(), "utf8"));
-    } catch (error) {
-      if (error?.code === "ENOENT") return {};
-      throw error;
-    }
-  };
   const writeStyles = (styles) => {
     const names = Object.keys(styles).sort();
     const body = names.map((name) => `  ${JSON.stringify(name)}: ${JSON.stringify(styles[name])}`).join(",\n");
+    fs.mkdirSync(path.dirname(stylesFile()), { recursive: true });
     fs.writeFileSync(stylesFile(), names.length === 0 ? "{}\n" : `{\n${body}\n}\n`);
   };
-  const styleNamed = (name) => {
-    const style = readStyles()[name];
-    if (!style) throw new Error(`No style "${name}"; list_styles shows what exists`);
-    return style;
-  };
-
   const definitionOf = (id) => {
     try {
       return ObjectDefinition.forId(id) ?? null;
@@ -124,7 +128,7 @@ module.exports = function registerEditStyleTools(ctx, { build, terrain, objectsI
         variants: [...byShape[0]].filter(([id]) => id !== wall).sort((a, b) => b[1] - a[1]).slice(0, 8)
           .map(([id, count]) => ({ id, count })),
       };
-      const styles = readStyles();
+      const styles = readStyleOverrides();
       styles[name] = style;
       writeStyles(styles);
       // Pieces that will stand side by side should be about as tall as the wall: a corner or a
@@ -151,56 +155,6 @@ module.exports = function registerEditStyleTools(ctx, { build, terrain, objectsI
     }
   );
 
-  /** Placements for a wall in `style` along `points`; shared with the generators. */
-  const planWall = (style, points, { closed = false, gates = [], towerEvery = 0, towerSize = 2, z: plane = 0, side = "left", facing = "out" } = {}) => {
-    const { pieces, openings } = geometry.wallPath(points, { closed, gaps: gates, side, facing });
-    const placements = [];
-    const byTile = new Map();
-    for (const piece of pieces) {
-      // Shape 1 corner pieces come from the wall loc, as on Varrock's houses.
-      const id = piece.type === 2 ? style.corner ?? style.wall : piece.type === 9 ? style.diagonal ?? style.wall : style.wall;
-      byTile.set(`${piece.x},${piece.y},${piece.type}`, { id, ...piece });
-    }
-    // Towers: a square of wall round every towerEvery-th corner along the path, replacing the
-    // run inside it.
-    if (towerEvery > 0) {
-      const corners = closed && points.length > 2 ? [...points, points[0]] : points;
-      const along = [];
-      for (let i = 0; i + 1 < corners.length; i++) {
-        let [x, y] = corners[i];
-        const [tx, ty] = corners[i + 1];
-        while (x !== tx || y !== ty) {
-          along.push([x, y]);
-          x += Math.sign(tx - x);
-          y += Math.sign(ty - y);
-        }
-      }
-      if (!closed) along.push(corners[corners.length - 1]);
-      const half = Math.floor(towerSize / 2);
-      for (let i = 0; i < along.length; i += towerEvery) {
-        const [cx, cy] = along[i];
-        const x0 = cx - half;
-        const y0 = cy - half;
-        for (const key of [...byTile.keys()]) {
-          const [tx, ty] = key.split(",").map(Number);
-          if (tx >= x0 && tx < x0 + towerSize && ty >= y0 && ty < y0 + towerSize) byTile.delete(key);
-        }
-        const square = [[x0, y0], [x0 + towerSize, y0], [x0 + towerSize, y0 + towerSize], [x0, y0 + towerSize]];
-        for (const piece of geometry.wallPath(square, { closed: true, facing }).pieces) {
-          byTile.set(`${piece.x},${piece.y},${piece.type}`, { id: piece.type === 2 ? style.corner ?? style.wall : style.wall, ...piece });
-        }
-      }
-    }
-    for (const piece of byTile.values()) placements.push({ id: piece.id, x: piece.x, y: piece.y, z: plane, type: piece.type, face: piece.face });
-    const hang = style.gate ?? style.door;
-    for (const opening of openings) {
-      if (hang !== null && hang !== undefined && opening.type === 0) {
-        placements.push({ id: hang, x: opening.x, y: opening.y, z: plane, type: 0, face: opening.face });
-      }
-    }
-    return { placements, openings };
-  };
-
   tool(
     "build_wall",
     "Build a wall in a captured style along a path of tile corners ([[x, y], ...]; corner x, y is the south-west corner of tile x, y). Straight runs become wall pieces on tile edges, 45-degree runs diagonal pieces, and closed:true joins the last corner to the first (an enclosure). Many walls only have a finished face on one side: facing 'out' (default) or 'in' picks it for an enclosure, side 'left'/'right' of the walking direction for an open wall; a black wall in a screenshot is the back face, so flip it. gates are corners whose next edge stays open, with the style's gate or door hung in it (gateDoors:false leaves it open). towerEvery puts a towerSize x towerSize square of wall round every n-th corner. Live and persisted like place_objects; dryRun reports without placing.",
@@ -215,12 +169,13 @@ module.exports = function registerEditStyleTools(ctx, { build, terrain, objectsI
       facing: z.enum(["out", "in"]).default("out").describe("Closed walls: finished face outward or inward"),
       side: z.enum(["left", "right"]).default("left").describe("Open walls: finished face on this side of the walking direction"),
       z: z.number().int().min(0).max(3).default(0),
+      seed: z.number().int().min(0).max(2147483647).optional().describe("Vary straight pieces when the style has compatible variants"),
       dryRun: z.boolean().default(false),
     },
-    ({ style: styleName, points, closed = false, gates = [], gateDoors = true, towerEvery = 0, towerSize = 2, facing = "out", side = "left", z: plane = 0, dryRun = false }) => {
+    ({ style: styleName, points, closed = false, gates = [], gateDoors = true, towerEvery = 0, towerSize = 2, facing = "out", side = "left", z: plane = 0, seed, dryRun = false }) => {
       const style = styleNamed(styleName);
       const plan = planWall(gateDoors ? style : { ...style, gate: null, door: null }, points,
-        { closed, gates, towerEvery, towerSize, z: plane, side, facing });
+        { closed, gates, towerEvery, towerSize, z: plane, side, facing, seed });
       if (plan.placements.length > MAX_PIECES) throw new Error(`${plan.placements.length} pieces; split the wall`);
       const xs = plan.placements.map((p) => p.x);
       const ys = plan.placements.map((p) => p.y);
@@ -235,3 +190,8 @@ module.exports = function registerEditStyleTools(ctx, { build, terrain, objectsI
 
   return { styleNamed, planWall };
 };
+
+module.exports.readStyles = readStyles;
+module.exports.styleNamed = styleNamed;
+module.exports.planWall = planWall;
+module.exports.diagonalJoinOf = diagonalJoinOf;

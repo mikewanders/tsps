@@ -3,12 +3,19 @@
 const { randomUUID } = require("node:crypto");
 const Data = require("./Data.BeginnerTreasureTrails");
 const { playDig } = require("../trails/Dig.TreasureTrails");
+const Dialogue = require("../trails/Dialogue.TreasureTrails");
 const { TIERS, completedAttribute, sharedCompletedCount } = require("../trails/Tiers.TreasureTrails");
 const TRAIL_META = "treasure-trails:beginner";
 const COMPLETED_ATTRIBUTE = completedAttribute({ name: "beginner" });
 const COUNT_VARBIT_NAME = "collection_clues_beginner_completed";
 // The cache's collection log category name.
 const CATEGORY_NAME = "Beginner Treasure Trails";
+// Wiki Transcript:Uri, as the other tiers' Uri plays it; the line is the fallback.
+const URI_REFUSAL_VARIANT = "speaking-with-another-player-s-uri-or-with-incorrect-attire";
+const URI_REFUSAL = "I do not believe we have any business, Comrade.";
+// A random phrase from the transcript, then the player's "What?" (rsprox 91, 1862).
+const URI_STANDARD_VARIANT = "standard-dialogue";
+const URI_FALLBACK = Object.freeze([{ npc: "I have a story about that." }, { player: "What?" }]);
 let api;
 let core;
 let catalogue;
@@ -100,7 +107,7 @@ function itemBox(player, itemId, text) {
     .add(new core.ItemStatementDialogue(0, itemId, text)).add(new core.EndDialogue(1)));
 }
 
-function advance(player, snapshot) {
+function advance(player, snapshot, words = {}) {
   const trail = stillHeld(player, snapshot);
   if (!trail) return false;
   dismissUri(player);
@@ -110,11 +117,11 @@ function advance(player, snapshot) {
     player.getInventory().deleteAtSlot(trail.slot, 1);
     player.getInventory().adds(data().casket, 1);
     // rsprox (e.g. 227/00091.txt:346163, 346841): in a message box with the item, not chat.
-    itemBox(player, data().casket, "You've obtained a casket!");
+    itemBox(player, data().casket, words.casket ?? "You've obtained a casket!");
   } else {
     trail.item.setMetaValue(TRAIL_META, newStep({ ...trail.state, completed }));
     player.getInventory().refreshItems();
-    itemBox(player, trail.item.getId(), "You've found a new clue!");
+    itemBox(player, trail.item.getId(), words.clue ?? "You've found a new clue!");
   }
   return true;
 }
@@ -127,6 +134,22 @@ function dialogue(player, npcId, lines, onEnd) {
   player.getDialogueManager().startDialogues(chain);
 }
 
+function refuseUri(player, npc, npcId) {
+  const said = Dialogue.lines(Dialogue.transcript(player, npc, npcId, URI_REFUSAL_VARIANT));
+  Dialogue.play(player, npcId, said.length ? said : [{ npc: URI_REFUSAL }]);
+}
+
+/** Uri's lines and his hand-over box's words, both from the transcript, as the other tiers' Uri reads them. */
+function uriTranscript(player, npc, npcId) {
+  const steps = Dialogue.transcript(player, npc, npcId, URI_STANDARD_VARIANT);
+  const said = Dialogue.lines(steps);
+  const reply = steps?.find(step => typeof step.player === "string");
+  return {
+    spoken: said.length && reply ? [...said, { player: reply.player }] : URI_FALLBACK,
+    words: { clue: Dialogue.message(steps), casket: Dialogue.message(steps, true) },
+  };
+}
+
 function talk(event) {
   if (event.handled) return;
   const { player, npcId, npc } = event;
@@ -135,12 +158,19 @@ function talk(event) {
   if (npcId === data().uri) {
     const active = uris.get(player);
     if (!active || active.npc !== npc) return;
-    const trail = stillHeld(player, active.trail);
-    if (!trail || !emoteReady(player, trail.step)) { dismissUri(player); return; }
+    // Handled either way: falling through plays Uri's transcript, which announces a new clue.
     event.handled = true;
-    dialogue(player, npcId, ["Well done, you've completed the challenge!"], () => {
+    const trail = stillHeld(player, active.trail);
+    if (!trail || !emoteReady(player, trail.step)) {
+      refuseUri(player, npc, npcId);
+      // He waits for the outfit to go back on; without the clue he has no reason to stay.
+      if (!trail) dismissUri(player);
+      return;
+    }
+    const { spoken, words } = uriTranscript(player, npc, npcId);
+    Dialogue.play(player, npcId, spoken, () => {
       const current = stillHeld(player, trail);
-      if (uris.get(player)?.npc === npc && current && emoteReady(player, current.step)) advance(player, current);
+      if (uris.get(player)?.npc === npc && current && emoteReady(player, current.step)) advance(player, current, words);
     });
     return;
   }
@@ -306,6 +336,8 @@ module.exports = function attachBeginnerTreasureTrails(pluginApi) {
   api = pluginApi;
   core = api.core;
   catalogue = null;
+  // Beginner trails also run on free worlds, where TreasureTrails never attaches the transcripts.
+  Dialogue.attach(api);
   api.persistAttribute(COMPLETED_ATTRIBUTE, 0);
   for (const tier of TIERS) api.persistAttribute(completedAttribute(tier), 0);
   api.onItemAction("Clue scroll (beginner)", { Read: read, "Check steps": checkSteps });

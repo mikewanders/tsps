@@ -2645,9 +2645,10 @@ module.exports = function registerAKingdomDividedQuest(api) {
     ];
   }
 
-  function grantReward(player) {
+  function grantReward(player, _quest, options) {
     const sender = player.getPacketSender();
     sender.sendVarbit(VARBIT_ARCEUUS_SPELLBOOK_UNLOCKED, 1);
+    if (options?.autoCompleted === true) return;
     player.sendMessage("You can now use the new Arceuus spells and fight Yama.");
     player.sendMessage("Speak to Commander Fullore for the Book of the Dead and your antique lamps.");
   }
@@ -2737,6 +2738,7 @@ module.exports = function registerAKingdomDividedQuest(api) {
   api.persistAttribute(`${HELPED_ATTRIBUTE}.shayzien`);
 
   quest = registerQuest(api, {
+    combatNpcIds: () => [JUDGE_OF_YAMA_NPC_ID, ASSASSIN_SETTLEMENT_ID, ASSASSIN_SHAYZIEN_ID, XAMPHUR_ID],
     key: "a_kingdom_divided",
     name: "A Kingdom Divided",
     varpId: VARP_AKD,

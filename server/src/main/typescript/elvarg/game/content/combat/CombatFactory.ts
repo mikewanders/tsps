@@ -1,3 +1,4 @@
+import { ActorPresentation } from '../../model/ActorPresentation';
 import { CrossFloor } from "../../CrossFloor";
 import { CombatPosition } from "./CombatPosition";
 import { NpcCombatSounds } from "../../definition/NpcCombatSounds";
@@ -155,7 +156,7 @@ export class CombatFactory {
             for (const resolver of PluginManager.getCombatMethodResolvers()) {
                 const resolved = resolver.resolve(attacker);
                 if (resolved) {
-                    return resolved;
+                    return player.isSpecialActivated()?getPlayerCombatSpecial(player)?.resolveProvidedMethod(resolved)??resolved:resolved;
                 }
             }
 
@@ -1079,6 +1080,7 @@ export class CombatFactory {
     }
 
     public static executeHit(qHit: PendingHit) {
+        if(qHit&&!ActorPresentation.inScope(qHit))return ActorPresentation.run(qHit,()=>CombatFactory.executeHit(qHit));
         if (!qHit) {
             return;
         }
@@ -1146,7 +1148,7 @@ export class CombatFactory {
             const sender = playerTarget.getPacketSender();
             if (playerTarget.getRights() != PlayerRights.DEVELOPER && (playerTarget.busy()
                 || sender.hasInterruptibleInterface() || sender.hasInputPrompt())) {
-                sender.sendInterfaceRemoval();
+                sender.sendInterfaceRemoval(true);
             }
 
             // Prayer effects.
@@ -1243,7 +1245,7 @@ export class CombatFactory {
             if (target.isPlayer() && CombatFactory.wearingRecoilRing(target.getAsPlayer())) {
                 CombatFactory.handleRecoil(target.getAsPlayer(), attacker, damage);
             }
-            if (target.hasVengeanceReturn()) {
+            if (target.hasVengeanceReturn() && resolvedHit.triggersVengeance?.() !== false) {
                 CombatFactory.handleVengeance(target, attacker, damage);
             }
         }
@@ -1417,14 +1419,14 @@ export class CombatFactory {
         }
     }
 
-    public static disableProtectionPrayers(player: Player) {
+    public static disableProtectionPrayers(player: Player, durationSeconds = 5) {
         // Player has already been prayer-disabled
         if (!player.getCombat().getPrayerBlockTimer().finished()) {
             return;
         }
         // OSRS: the dragon scimitar's Sever blocks protection prayers for 8
         // ticks (4.8s). The shared timer counts whole seconds, so use 5.
-        player.getCombat().getPrayerBlockTimer().start(5);
+        player.getCombat().getPrayerBlockTimer().start(Math.max(1, Math.ceil(durationSeconds)));
         PrayerHandler.resetPrayers(player, PrayerHandler.PROTECTION_PRAYERS);
         player.sendMessage("You have been disabled and can no longer use protection prayers.");
     }
@@ -1651,6 +1653,9 @@ export class CombatFactory {
         }
     }
 
+    /** Ticks an NPC's own attack must have been due before a second player's hit turns it (single-way combat). */
+    private static readonly SINGLE_WAY_RETARGET_TICKS = 8;
+
     static handleRetaliation(attacker: Mobile, target: Mobile) {
         // Auto-retaliation must obey the same viewer-resolved NPC options as a direct Attack.
         const attackable = () => !target.isPlayer() || !attacker.isNpc()
@@ -1684,7 +1689,21 @@ export class CombatFactory {
             currentTarget.isNpc() &&
             currentTarget.getAsNpc().getOwner() == null;
 
-        if (!hasActiveDifferentTarget || npcCanRetargetInMulti || npcLeavesNpcFight) {
+        // In single-way combat an NPC set on one player turns on another who hits it once its own attack has
+        // been due for 8 ticks: on the first hit at least its attack speed + 8 ticks after its last attack.
+        // Until then it keeps its target, and the hitter's hold (canAttackPermission) keeps it from attacking
+        // them. rsprox captures, last attack -> hits without a turn -> turn: 225/01611 t170 -> 174, 178 -> 182;
+        // 229/02787 t765 -> 769, 773 -> 777; 227/01718 t7873 -> 7880 -> 7885. docs/single-combat.md.
+        // Ours: the recordings are all 4-tick NPCs (a turn at +12), read as attack speed + 8; and one that
+        // never attacked (a safespotted one) has only its flinch to wait out, 8 ticks past it.
+        const npcTurnsInSingle =
+            target.isNpc() &&
+            attacker.isPlayer() &&
+            currentTarget != null &&
+            currentTarget.isPlayer() &&
+            target.getCombat().ticksSinceAttackReady() >= CombatFactory.SINGLE_WAY_RETARGET_TICKS;
+
+        if (!hasActiveDifferentTarget || npcCanRetargetInMulti || npcLeavesNpcFight || npcTurnsInSingle) {
             let auto_ret = false;
             if (target.isPlayer()) {
                 // combat:no-retaliate: a player mid-action that ignores hits (chopping an Ent trunk).
@@ -1710,10 +1729,13 @@ export class CombatFactory {
             // (playerhit_n_retaliate / pvp_retaliate), not just NPCs
             // (npc_default_retaliate) - restricting it to NPCs let players counter
             // on the very next tick regardless of weapon speed.
+            // An NPC turning from one player to another in single-way combat flinches too (the captures above:
+            // the turn at t182 and the attack at 184, 7885 and 7887).
             if (
                 currentTarget == null ||
                 currentTarget.getHitpoints() <= 0 ||
-                !currentTarget.isRegistered()
+                !currentTarget.isRegistered() ||
+                (npcTurnsInSingle && hasActiveDifferentTarget && !npcCanRetargetInMulti)
             ) {
                 const attackSpeed = Math.max(
                     1,
@@ -1723,6 +1745,13 @@ export class CombatFactory {
             }
             TaskManager.submit(new CombatFactoryTask(1, target, false, () => {
                 if (!attackable()) return;
+                // Aggression may have selected a player since this NPC retaliation was queued.
+                // Opt-in player-priority hunters must not be pulled back into the NPC fight.
+                const liveTarget = target.getCombat().getTarget();
+                if (target.isNpc() && target.hasFlag("combat:prefer-players") && attacker.isNpc()
+                    && liveTarget?.isPlayer() && liveTarget.isRegistered() && liveTarget.getHitpoints() > 0) {
+                    return;
+                }
                 if (target.isPlayer() &&
                     (!target.getAsPlayer().autoRetaliateReturn() || playerIsBusy()
                         || target.hasFlag?.("combat:no-retaliate") === true)) {
@@ -2014,6 +2043,11 @@ export class CombatFactory {
             slot = Equipment.WEAPON_SLOT;
         }
         const ammoItem = player.getEquipment().get(slot);
+
+        // `ranged:ammo-fired` { player, itemId, amount }: worn ammunition or a thrown weapon leaving the
+        // player, kept or not (a league's "Shoot 6 iron arrows"). Plugin-owned ammunition and charged bows
+        // returned above, as did a shot `combat:ammo-saving` spared outright.
+        PluginManager.emitCustomEvent("ranged:ammo-fired", { player, itemId: ammoItem.getId(), amount });
 
         // Per shot: 20% break, (80 - recovery)% land on the floor where the target stood,
         // the rest is recovered by a plugin (Ava's devices).

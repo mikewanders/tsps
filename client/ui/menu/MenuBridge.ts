@@ -136,6 +136,8 @@ export function osrsTargetLabel(e: OsrsMenuEntry, opts: TargetLabelOptions = {})
                 return 16748608; // orange
             case MenuTargetType.PLAYER:
                 return 16777215; // white
+            case MenuTargetType.WORLD_ENTITY:
+                return 0xeda6ed; // boats and other world entities: pink
             default:
                 return 16777215;
         }
@@ -165,7 +167,9 @@ export function osrsTargetLabel(e: OsrsMenuEntry, opts: TargetLabelOptions = {})
                   )
                 : arrow.right;
         const right = rightBase.length ? `${colorStartTag(baseColor)}${rightBase}` : "";
-        t = left.length && right.length ? `${left} -> ${right}` : `${left}${right}`;
+        // OSRS ends the selected name with a white colour tag, so the arrow never takes the
+        // hovered row's yellow.
+        t = left.length && right.length ? `${left}${colorStartTag(0xffffff)} -> ${right}` : `${left}${right}`;
     } else {
         const base =
             e.targetType === MenuTargetType.NPC || e.targetType === MenuTargetType.PLAYER
@@ -222,7 +226,7 @@ export function worldEntriesToSimple(
     if (register && opts.resetMenuState !== false) {
         opts.menuState?.reset();
     }
-    const intermediate: SimpleMenuEntry[] = filterMinimenuEntries(source || [], opts.blockModes).map((e) => {
+    const toSimple = (e: OsrsMenuEntry): SimpleMenuEntry => {
         const action = e.spellCast ? MenuAction.Cast : inferMenuAction(e.option, e.targetType);
         // osrsTargetLabel already includes the level text for NPCs/players
         const label = osrsTargetLabel(e, opts.label) || undefined;
@@ -248,6 +252,8 @@ export function worldEntriesToSimple(
                 typeof e.playerServerId === "number"
                     ? e.playerServerId
                     : ((e.spellCast?.playerServerId as number | undefined) ?? undefined),
+            // A loc's cache sub-ops (a fairy ring's favourites) open a nested menu.
+            subEntries: e.subEntries?.map(toSimple),
             onClick: (gx?: number, gy?: number, ctx?: MenuClickContext) => {
                 const evt = typeof toEvt === "function" ? toEvt(gx, gy) : undefined;
                 try {
@@ -257,7 +263,8 @@ export function worldEntriesToSimple(
                 }
             },
         };
-    });
+    };
+    const intermediate: SimpleMenuEntry[] = filterMinimenuEntries(source || [], opts.blockModes).map(toSimple);
     // Client plugins (e.g. the menu entry swapper) reorder the sorted menu before it is used.
     const context = {
         surface: "world",
@@ -363,7 +370,7 @@ export function widgetEntriesToSimple(
         // Item Examine (including static equipment slots) keeps its local text/price
         // owner. An itemless CC_CREATE row can instead configure Examine as an op.
         const examineOperation = lower === "examine" && hasNativeWidgetOperation(e) &&
-            widget?.fileId === -1 && widget?.itemId < 0 && typeof e.onClick !== "function";
+            (widget?.fileId === -1 || widget?.examineAsOperation === true) && widget?.itemId < 0 && typeof e.onClick !== "function";
         const shouldDispatchWidgetAction =
             !e.suppressWidgetAction &&
             lower !== "cancel" &&
@@ -454,11 +461,13 @@ export function widgetEntriesToSimple(
         // The submenu header shows the parent entry's target; sub rows have no target.
         // A pinned submenu row is itself one row: it keeps no copy of its op's submenu.
         if (pinnedSubIndex === undefined && Array.isArray(e.subOptions) && e.subOptions.length > 0) {
-            mapped.subEntries = e.subOptions.map((subText, subIdx) => ({
-                option: subText,
-                target: "",
-                onClick: buildOnClick(e, subText, "", subIdx + 1),
-            }));
+            mapped.subEntries = e.subOptions
+                .map((subText, subIdx) => ({
+                    option: subText,
+                    target: "",
+                    onClick: buildOnClick(e, subText, "", subIdx + 1),
+                }))
+                .filter((sub) => sub.option.length > 0);
         }
         return mapped;
     });

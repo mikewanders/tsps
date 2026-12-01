@@ -26,7 +26,12 @@ before(async () => {
  mockApi = {
   core: { ...PluginManager.getCoreApi(), WorldDefinition: { hasGlobalWorldTag: () => dwarfOperated } },
   spawnNpc: ({ id }) => {
-    const npc = { id, removed: false, moveTo() {}, performAnimation() {}, setScriptedMovement() {} };
+    const npc = {
+      id, removed: false, inViewMoves: [], plainMoves: 0,
+      moveTo() { npc.plainMoves++; },
+      teleportInView(location) { npc.inViewMoves.push([location.getX(), location.getY()]); },
+      performAnimation() {}, setScriptedMovement() {},
+    };
     spawned.push(npc);
     return npc;
   },
@@ -54,7 +59,7 @@ function player({ smithing = 99, items = {}, hands = -1, cape = -1 } = {}) {
   if (hands !== -1) equipment[Equipment.HANDS_SLOT] = { getId: () => hands };
   if (cape !== -1) equipment[Equipment.CAPE_SLOT] = { getId: () => cape };
   const p = {
-    messages: [], spam: [], xp: 0, varbits: new Map(), dialogues: 0, statement: null, sounds: [], menu: null, inventory,
+    messages: [], spam: [], xp: 0, varbits: new Map(), dialogues: 0, statement: null, sounds: [], menu: null, inventory, locAnims: [],
     index: ++playerIndex, location: new Location(1940, 4960, 0), runEnergy: 10000, moving: false,
     getIndex: () => p.index,
     getLocation: () => p.location,
@@ -99,6 +104,7 @@ function player({ smithing = 99, items = {}, hands = -1, cape = -1 } = {}) {
           if (name === "sendVarbit") p.varbits.set(args[0], args[1]);
           if (name === "sendCreationMenu") p.menu = args[0];
           if (name === "sendSound") p.sounds.push(args[0]);
+          if (name === "sendObjectAnimation") p.locAnims.push(args);
           if (name === "sendTypedMessage") p.spam.push(args[1]);
           return sender;
         };
@@ -549,6 +555,20 @@ test("helpers with no hot bars can cool another player's bars, using one bucket"
   assert.equal(nobody.inventory.get(ItemIds.BUCKET_OF_WATER), 1);
 });
 
+test("entering animates the three belt pieces and all five gears, as captured", () => {
+  Machinery._test.startup();
+  const p = player();
+  BlastFurnace._test.enterRoom({ player: p });
+  const sent = p.locAnims.map(([object, animation]) =>
+    `${object.getLocation().getX()},${object.getLocation().getY()}:${animation.getId()}`);
+  // rsprox 105653 tick 516: 2435 on the belt, 2436 on the drive belts, cogs and gear box.
+  assert.deepEqual(sent.sort(), [
+    "1943,4965:2435", "1943,4966:2435", "1943,4967:2435",
+    "1944,4965:2436", "1944,4967:2436", "1945,4965:2436", "1945,4966:2436", "1945,4967:2436",
+  ]);
+  BlastFurnace._test.leaveRoom({ player: p });
+});
+
 test("overheating breaks parts without damage; hammer repairs award XP only once", (t) => {
   dwarfOperated = false;
   t.mock.method(Math, "random", () => 1);
@@ -599,6 +619,19 @@ test("iron with coal smelts into steel with half the coal; the rest is iron", ()
   assert.ok(Math.abs(p.xp - (6 * 17.5 + 4 * 12.5)) < 1e-9);
   assert.equal(p.varbits.get(943), 6, "steel bar varbit");
   assert.equal(p.varbits.get(DISPENSER), 1, "pouring");
+});
+
+// Issue 6665: clients drop an NPC from view for the tick of a plain moveTo, so an ore moved that way
+// every tick was never drawn after it spawned. Live floats it along with an in-view teleport (as the
+// Motherlode Mine pay-dirt does, #6420).
+test("ore rides the belt one tile a tick with in-view teleports, never a plain moveTo", () => {
+  const p = player({ items: { [ItemIds.IRON_ORE]: 4 } });
+  stateOf(p).coffer = 1000;
+  putOre(p);
+  assert.equal(spawned.length, 1, "one ore npc");
+  ticks(3);
+  assert.deepEqual(spawned[0].inViewMoves, [[1942, 4965], [1942, 4964], [1942, 4963]]);
+  assert.equal(spawned[0].plainMoves, 0, "a plain moveTo hides the ore for the tick");
 });
 
 test("mithril waits in the pot for its coal, and primary ore is capped at 28", () => {

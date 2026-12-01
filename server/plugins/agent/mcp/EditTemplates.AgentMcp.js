@@ -1,6 +1,6 @@
 const fs = require("fs");
-const path = require("path");
 const geometry = require("./EditGeometry.AgentMcp");
+const { templatesDir, templateFile, templateExists, readTemplate, listTemplates } = require("./MapTemplateFiles");
 
 // Templates: copy a structure that already stands in the world (a Varrock house, a
 // Falador tower) and paste it anywhere, turned in quarter turns.
@@ -14,10 +14,9 @@ const geometry = require("./EditGeometry.AgentMcp");
 //   list_templates   - what has been captured
 //   paste_template   - place a template at a tile, rotated; dryRun reports without placing
 //
-// Templates are data in plugins/agent/data/templates/<name>.json, one file each, so a good
+// Runtime captures live in plugins/agent/data/templates/<name>.json, overlaid on the editor’s bundled templates, so a good
 // capture can be committed and reused like a preset.
 
-const NAME = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 const MAX_TILES = 4096;
 // Tile flags kept in a pasted floor. 1 marks the tile blocked and 2 links it to the plane
 // below (bridges); both describe the place it was captured from, not the new one.
@@ -36,20 +35,6 @@ function serialize(template) {
 module.exports = function registerEditTemplateTools(ctx, { build, terrain }) {
   const { core, tool, z } = ctx;
   const { MapObjects, ObjectDefinition, RegionManager } = core;
-
-  const templatesDir = () =>
-    process.env.AGENT_MCP_TEMPLATES_DIR ?? path.resolve(__dirname, "..", "data", "templates");
-  const templateFile = (name) => {
-    if (!NAME.test(name)) throw new Error(`Template name "${name}" must be lowercase letters, digits, - or _`);
-    return path.join(templatesDir(), `${name}.json`);
-  };
-  const readTemplate = (name) => {
-    const file = templateFile(name);
-    if (!fs.existsSync(file)) {
-      throw new Error(`No template "${name}"; list_templates shows what exists`);
-    }
-    return JSON.parse(fs.readFileSync(file, "utf8"));
-  };
 
   const definitionOf = (id) => {
     try {
@@ -159,7 +144,7 @@ module.exports = function registerEditTemplateTools(ctx, { build, terrain }) {
 
   tool(
     "capture_template",
-    "Copy a structure that stands in the world into a reusable template: every loc in the rectangle on the chosen planes (cache scenery and placed objects alike), plus its terrain (floor overlays, underlays, heights, flags) unless terrain is false. Saved as plugins/agent/data/templates/<name>.json; paste_template places it anywhere, rotated. Draw the rectangle tight round one building so neighbours and loose scenery stay out.",
+    "Copy a structure that stands in the world into a reusable template: every loc in the rectangle on the chosen planes (cache scenery and placed objects alike), plus its terrain (floor overlays, underlays, heights, flags) unless terrain is false. Saved as plugins/agent/data/templates/<name>.json (or AGENT_MCP_TEMPLATES_DIR); paste_template places it anywhere, rotated. Draw the rectangle tight round one building so neighbours and loose scenery stay out.",
     {
       name: z.string().describe("Template name: lowercase letters, digits, - or _"),
       x1: z.number().int().describe("Rectangle corner x"),
@@ -173,7 +158,7 @@ module.exports = function registerEditTemplateTools(ctx, { build, terrain }) {
     },
     ({ name, x1, y1, x2, y2, planes = [0, 1, 2, 3], terrain: withTerrain = true, about, overwrite = false }) => {
       const file = templateFile(name);
-      if (fs.existsSync(file) && !overwrite) {
+      if (templateExists(name) && !overwrite) {
         throw new Error(`Template "${name}" exists; pass overwrite:true to replace it`);
       }
       const area = rect(x1, y1, x2, y2);
@@ -228,15 +213,7 @@ module.exports = function registerEditTemplateTools(ctx, { build, terrain }) {
     "Templates captured with capture_template: name, about, size, and how many locs and terrain tiles each holds.",
     {},
     () => {
-      const dir = templatesDir();
-      if (!fs.existsSync(dir)) return { count: 0, templates: [] };
-      const templates = fs.readdirSync(dir).filter((file) => file.endsWith(".json")).sort().map((file) => {
-        const template = JSON.parse(fs.readFileSync(path.join(dir, file), "utf8"));
-        return {
-          name: template.name, about: template.about, width: template.width, height: template.height,
-          objects: template.objects.length, tiles: template.tiles.length, source: template.source,
-        };
-      });
+      const templates = listTemplates();
       return { count: templates.length, templates };
     }
   );
@@ -328,7 +305,7 @@ module.exports = function registerEditTemplateTools(ctx, { build, terrain }) {
       let level = null;
       if (flatten && terrainMode !== "all") {
         const { x1, y1, x2, y2 } = plan.bounds;
-        const levelling = terrain.levelEdits(x1, y1, x2, y2, { blend: 2 });
+        const levelling = terrain.levelEdits(x1, y1, x2, y2, { blend: 2, plane });
         plan.edits.unshift(...levelling.edits);
         level = { level: levelling.level, tilesChanged: levelling.moved, spread: levelling.spread };
         if (levelling.level === null) level.note = "No stored heights under the footprint; left as it is";

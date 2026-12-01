@@ -5317,7 +5317,7 @@ module.exports = function registerDesertTreasureII(api) {
     inventory.deleteNumber(UNCHARGED_CELL, amount);
     inventory.adds(CHARGED_CELL, amount);
     p.performAnimation(new api.core.Animation(ALTAR_IMBUE_ANIM));
-    p.performGraphic(new api.core.Graphic(ALTAR_IMBUE_GFX, api.core.GraphicHeight.SURGE_CAST));
+    p.performGraphic(new api.core.Graphic(ALTAR_IMBUE_GFX, api.core.GraphicHeight.SPELL_CAST));
     p.getPacketSender().sendSound(ALTAR_IMBUE_SOUND, 0, 0);
     itemStatement(p, CHARGED_CELL, "You use the altar to imbue your cells with ancient energy.");
   }
@@ -6516,6 +6516,16 @@ module.exports = function registerDesertTreasureII(api) {
       syncNativeProgress(p);
       if (index === undefined) openVaultPlaque(p);
       else statement(p, `The statue looks like it's meant to be holding something. A plaque on it reads: '${STATUE_TITLES[index]}'`);
+      return true;
+    }
+    // Once its medallion is back, and for all four after the quest (rsprox 1827, 3168 at the
+    // vault's statues 49499 and 49501): "The statue is holding a medallion."
+    if (STATUES.has(objectId)) {
+      const index = STATUES.get(objectId);
+      const holding = s >= S.COMPLETE || (placedMask(p) & (1 << index)) !== 0;
+      statement(p, holding
+        ? `The statue is holding a medallion. A plaque on it reads: '${STATUE_TITLES[index]}'`
+        : `The statue looks like it's meant to be holding something. A plaque on it reads: '${STATUE_TITLES[index]}'`);
       return true;
     }
     if (vaultTile && ([O.VAULT_DOOR, O.VAULT_DOOR_2, O.VAULT_DOOR_3].includes(objectId)

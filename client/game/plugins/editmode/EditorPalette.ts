@@ -1,4 +1,4 @@
-import { createConfigIcon } from "./EditorToolbar";
+import { createEditorCloseButton, createConfigIcon, EDITOR_TOP_BAR_CLEARANCE } from "./EditorToolbar";
 
 /**
  * Search palette ported from elvarg-web-client: NPC/object/item modes, cache
@@ -17,36 +17,57 @@ export interface EditorPaletteOptions {
     onQueryChange: (query: string) => void;
     onPick: (id: number) => void;
     onInspect: (id: number) => void;
+    onAddSwatch?: (id: number, name: string) => void;
+    onClose: () => void;
+    loadThumbnail?: (kind: PaletteMode, id: number) => Promise<string | undefined>;
 }
 
 export class EditorPalette {
     private readonly element: HTMLDivElement;
     private readonly input: HTMLInputElement;
     private readonly results: HTMLDivElement;
+    private readonly objectControls: HTMLDivElement;
+    private readonly modeToggle = document.createElement("div");
+    private readonly header = document.createElement("div");
+    private readonly title = document.createElement("strong");
     private readonly modeButtons: Record<PaletteMode, HTMLButtonElement>;
     private mode: PaletteMode = "npc";
     private selectedId = -1;
+    private readonly recent = new Map<PaletteMode, PaletteResult[]>();
+    private readonly thumbnailCache = new Map<string, string>();
+    private readonly queuedThumbnails = new Set<HTMLImageElement>();
+    private observer?: IntersectionObserver;
+    private frame?: number;
+    private rendering = false;
+    private pickedForSet?: ReadonlySet<number>;
+    private lastResults?: PaletteResult[];
+    private lastLoading?: boolean;
+    private lastMode?: PaletteMode;
 
     public constructor(private readonly options: EditorPaletteOptions) {
         this.element = document.createElement("div");
         this.element.dataset.mapEditor = "search";
         Object.assign(this.element.style, {
             position: "fixed",
-            left: "62px",
-            top: "112px",
+            left: "var(--map-editor-panel-left, 62px)",
+            top: EDITOR_TOP_BAR_CLEARANCE,
             zIndex: "10002",
             display: "none",
-            width: "310px",
+            width: "min(310px, calc(100vw - var(--map-editor-panel-left, 62px) - 13px))",
+            boxSizing: "border-box",
+            maxHeight: "calc(100dvh - 80px)",
+            overflowY: "auto",
             padding: "10px",
             border: "1px solid rgba(255, 255, 255, 0.16)",
             borderRadius: "6px",
             color: "#eef4ff",
+            colorScheme: "dark",
             background: "rgba(18, 20, 24, 0.97)",
             boxShadow: "0 12px 32px rgba(0, 0, 0, 0.42)",
             font: "13px/1.4 sans-serif",
         });
 
-        const modeToggle = document.createElement("div");
+        const modeToggle = this.modeToggle;
         Object.assign(modeToggle.style, {
             display: "grid",
             gridTemplateColumns: "repeat(3, 1fr)",
@@ -58,6 +79,15 @@ export class EditorPalette {
             loc: this.createModeButton("Objects", "loc"),
             item: this.createModeButton("Items", "item"),
         };
+        for (const mode of ["loc", "npc", "item"] as const) {
+            try {
+                const recent: unknown = JSON.parse(localStorage.getItem(`map-editor:recent:${mode}`) ?? "[]");
+                if (Array.isArray(recent)) this.recent.set(mode, recent.filter(({ id, name } = {}) =>
+                    Number.isInteger(id) && typeof name === "string").slice(0, 8));
+            } catch {
+                // Browsing cache definitions still works when browser storage is disabled.
+            }
+        }
         modeToggle.append(this.modeButtons.npc, this.modeButtons.loc, this.modeButtons.item);
 
         this.input = document.createElement("input");
@@ -91,8 +121,26 @@ export class EditorPalette {
             marginTop: "8px",
             overflowY: "auto",
         });
+        if (options.loadThumbnail && typeof window.IntersectionObserver === "function") {
+            this.observer = new window.IntersectionObserver((entries) => {
+                for (const entry of entries) {
+                    const image = entry.target as HTMLImageElement;
+                    if (entry.isIntersecting) this.queuedThumbnails.add(image);
+                    else this.queuedThumbnails.delete(image);
+                }
+                this.scheduleThumbnail();
+            }, { root: this.results, rootMargin: "48px" });
+        }
 
-        this.element.append(modeToggle, this.input, this.results);
+        this.objectControls = document.createElement("div");
+        this.objectControls.hidden = this.mode !== "loc";
+        const close = createEditorCloseButton("Close asset search", options.onClose);
+        this.header.append(this.title, close);
+        this.header.style.marginBottom = "7px";
+        this.header.style.alignItems = "center";
+        this.header.style.justifyContent = "space-between";
+        this.header.style.display = "none";
+        this.element.append(this.header, modeToggle, this.objectControls, this.input, this.results);
         this.element.addEventListener("mousedown", (event) => event.stopPropagation());
         this.element.addEventListener("click", (event) => event.stopPropagation());
         document.body.appendChild(this.element);
@@ -101,7 +149,16 @@ export class EditorPalette {
 
     public setVisible(visible: boolean): void {
         this.element.style.display = visible ? "block" : "none";
-        if (visible) this.input.focus();
+        if (visible) {
+            this.input.focus();
+            this.scheduleThumbnail();
+        }
+    }
+
+    public setLayout(scattering: boolean): void {
+        this.modeToggle.style.display = "grid";
+        this.header.style.display = "flex";
+        this.title.textContent = scattering ? "Scatter scenery" : this.mode === "npc" ? "NPCs" : this.mode === "item" ? "Ground items" : "Objects";
     }
 
     public isVisible(): boolean {
@@ -110,16 +167,47 @@ export class EditorPalette {
 
     public setMode(mode: PaletteMode): void {
         this.mode = mode;
+        this.objectControls.hidden = mode !== "loc";
         const label = mode === "npc" ? "NPC" : mode === "loc" ? "object" : "item";
         this.input.placeholder = `Search ${label} name or ID`;
         this.renderModeButtons();
     }
 
+    public setObjectControls(controls: HTMLElement): void {
+        this.objectControls.replaceChildren(controls);
+    }
+
     public setSelectedId(id: number): void {
+        if (this.selectedId === id) return;
         this.selectedId = id;
+        this.syncResultButtons();
+    }
+
+    public editScatterMembership(selected?: ReadonlySet<number>): void {
+        this.pickedForSet = selected;
+        this.syncResultButtons();
+    }
+
+    private syncResultButtons(): void {
+        for (const row of this.results.querySelectorAll<HTMLElement>("[data-object-result]")) {
+            const id = Number(row.dataset.objectResult);
+            const picked = this.pickedForSet ? this.pickedForSet.has(id) : this.selectedId === id;
+            row.setAttribute("aria-selected", String(picked));
+            row.style.background = picked ? "#3b82f6" : "transparent";
+            const name = row.querySelector<HTMLButtonElement>("[data-pick-result]")!;
+            name.textContent = this.pickedForSet ? `${picked ? "✓ " : "+ "}${name.dataset.pickResult}` : name.dataset.pickResult!;
+            if (this.pickedForSet) name.setAttribute("aria-pressed", String(picked));
+            else name.removeAttribute("aria-pressed");
+        }
     }
 
     public renderResults(results: PaletteResult[], loading: boolean): void {
+        if (this.lastResults === results && this.lastMode === this.mode && this.lastLoading === loading) return;
+        this.lastResults = results;
+        this.lastMode = this.mode;
+        this.lastLoading = loading;
+        this.observer?.disconnect();
+        this.queuedThumbnails.clear();
         this.results.replaceChildren();
         if (loading) {
             this.results.appendChild(this.createMessageRow("Indexing the cache…"));
@@ -127,6 +215,14 @@ export class EditorPalette {
         }
         if (results.length === 0) {
             const query = this.input.value.trim();
+            const recent = this.recent.get(this.mode);
+            if (!query && recent?.length) {
+                this.results.append(this.createMessageRow("Recently used"));
+                for (const result of recent) this.results.append(this.createResultRow(result));
+                this.syncResultButtons();
+                this.scheduleThumbnail();
+                return;
+            }
             const label = this.mode === "npc" ? "NPC" : this.mode === "loc" ? "object" : "item";
             this.results.appendChild(this.createMessageRow(query.length === 0 ? `Type an ${label} name or cache ID.` : `No matching ${label}s.`));
             return;
@@ -134,10 +230,51 @@ export class EditorPalette {
         for (const result of results) {
             this.results.appendChild(this.createResultRow(result));
         }
+        this.syncResultButtons();
+        this.scheduleThumbnail();
     }
 
     public remove(): void {
+        this.observer?.disconnect();
+        this.queuedThumbnails.clear();
+        if (this.frame !== undefined) cancelAnimationFrame(this.frame);
         this.element.remove();
+    }
+
+    private scheduleThumbnail(): void {
+        if (this.frame !== undefined || this.rendering || !this.isVisible() || !this.options.loadThumbnail) return;
+        this.frame = requestAnimationFrame(() => {
+            this.frame = undefined;
+            if (!this.element.isConnected || !this.isVisible()) return;
+            const image = this.queuedThumbnails.values().next().value;
+            if (!image) return;
+            this.queuedThumbnails.delete(image);
+            if (!image.isConnected) { this.scheduleThumbnail(); return; }
+            this.observer?.unobserve(image);
+            const id = Number(image.dataset.assetThumbnail);
+            const kind = image.dataset.assetKind as PaletteMode;
+            const key = `${kind}:${id}`;
+            const cached = this.thumbnailCache.get(key);
+            if (cached) {
+                image.src = cached;
+                image.style.visibility = "";
+                this.scheduleThumbnail();
+                return;
+            }
+            this.rendering = true;
+            void this.options.loadThumbnail!(kind, id).then((imageUrl) => {
+                if (!imageUrl) return;
+                this.thumbnailCache.set(key, imageUrl);
+                if (this.thumbnailCache.size > 192) this.thumbnailCache.delete(this.thumbnailCache.keys().next().value!);
+                if (image.isConnected) {
+                    image.src = imageUrl;
+                    image.style.visibility = "";
+                }
+            }).catch(() => {}).finally(() => {
+                this.rendering = false;
+                this.scheduleThumbnail();
+            });
+        });
     }
 
     private createModeButton(label: string, mode: PaletteMode): HTMLButtonElement {
@@ -185,7 +322,8 @@ export class EditorPalette {
         row.setAttribute("aria-selected", String(selected));
         Object.assign(row.style, {
             width: "100%",
-            minHeight: "34px",
+            minHeight: this.options.loadThumbnail ? (this.mode === "item" ? "38px" : "48px") : "34px",
+            flexShrink: "0",
             boxSizing: "border-box",
             display: "flex",
             alignItems: "center",
@@ -200,6 +338,23 @@ export class EditorPalette {
         const pick = document.createElement("button");
         pick.type = "button";
         pick.textContent = `${result.id} · ${result.name}`;
+        if (this.mode === "loc") {
+            row.dataset.objectResult = String(result.id);
+            pick.dataset.pickResult = pick.textContent;
+        }
+        if (this.options.loadThumbnail) {
+            const image = document.createElement("img");
+            image.dataset.assetThumbnail = String(result.id);
+            image.dataset.assetKind = this.mode;
+            if (this.mode === "loc") image.dataset.locThumbnail = String(result.id);
+            image.alt = "";
+            const size = this.mode === "item" ? "36px" : "46px";
+            Object.assign(image.style, { width: size, height: size, flex: `0 0 ${size}`,
+                objectFit: "contain", visibility: "hidden", borderRadius: "3px" });
+            row.append(image);
+            if (this.observer) this.observer.observe(image);
+            else if (this.queuedThumbnails.size < 8) this.queuedThumbnails.add(image);
+        }
         Object.assign(pick.style, {
             flex: "1",
             minWidth: "0",
@@ -231,12 +386,17 @@ export class EditorPalette {
             cursor: "pointer",
         });
         row.addEventListener("mouseenter", () => {
-            if (result.id !== this.selectedId) row.style.background = "rgba(255, 255, 255, 0.08)";
+            if (row.getAttribute("aria-selected") !== "true") row.style.background = "rgba(255, 255, 255, 0.08)";
         });
         row.addEventListener("mouseleave", () => {
-            if (result.id !== this.selectedId) row.style.background = "transparent";
+            if (row.getAttribute("aria-selected") !== "true") row.style.background = "transparent";
         });
         pick.addEventListener("click", () => {
+            if (this.mode === "loc" && this.pickedForSet) { this.options.onPick(result.id); return; }
+            const recent = [result, ...(this.recent.get(this.mode) ?? []).filter((item) => item.id !== result.id)].slice(0, 8);
+            this.recent.set(this.mode, recent);
+            this.lastResults = undefined;
+            try { localStorage.setItem(`map-editor:recent:${this.mode}`, JSON.stringify(recent)); } catch {}
             this.setSelectedId(result.id);
             this.options.onPick(result.id);
         });
@@ -244,7 +404,14 @@ export class EditorPalette {
             event.stopPropagation();
             this.options.onInspect(result.id);
         });
-        row.append(pick, inspect);
+        row.append(pick);
+        if (this.mode === "loc" && this.options.onAddSwatch) {
+            const add = document.createElement("button"); add.type = "button"; add.textContent = "+";
+            add.title = "Add to object swatches"; add.setAttribute("aria-label", `Add ${result.name} to object swatches`);
+            add.onclick = () => this.options.onAddSwatch?.(result.id, result.name);
+            row.append(add);
+        }
+        row.append(inspect);
         return row;
     }
 }

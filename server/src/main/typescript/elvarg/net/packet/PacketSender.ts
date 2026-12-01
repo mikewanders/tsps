@@ -96,6 +96,7 @@ import {
   encodeWidgetSetPlayerHead,
   encodeWidgetSetRoot,
   encodeWidgetSetText,
+  encodeWidgetSetActions,
   type ScriptInventorySnapshot,
   MAIN_INVENTORY_GROUP_ID,
   MAIN_INVENTORY_SLOT_FLAGS,
@@ -166,6 +167,16 @@ export const CREATION_MENU_MAX_QUANTITY = 28;
 // last (clientscript 2046 reads it for every menu whose enum 3623 entry is 1, the default).
 export const CREATION_MENU_LAST_ITEM_VARP = 2673;
 export const CREATION_MENU_LAST_ITEM_ATTRIBUTE = "creation-menu:last-item";
+// Clientscript 2046 looks up its first argument (the menu's mode) in this enum (default 1) and
+// gives the space key to the remembered item only when it is 1. The cache's one entry is 34 -> 0,
+// the Vale Totems carving menu: live keeps the other menus' last choice through a carve (issue 6841).
+const CREATION_MENU_REMEMBERS_LAST_ENUM = 3623;
+
+/** Whether a pick in a menu of this mode is the one the next menus' space key goes to. */
+export function creationMenuRemembersLastItem(mode: unknown): boolean {
+  const key = Number.isInteger(mode) ? mode as number : 0;
+  return CacheDefinitions.getEnumValues(CREATION_MENU_REMEMBERS_LAST_ENUM).get(key) !== 0;
+}
 // Widget transmit flags: bit (opIndex+1) must be set for that op to reach the server (see
 // WidgetActionRouter.shouldTransmitAction on the client) - ops 1-5 are Make 1/5/10/X/All.
 const CREATION_MENU_OP_FLAGS = (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5);
@@ -240,6 +251,8 @@ export class PacketSender {
   private busyModalHeld = false;
   private chatboxUnclamped = false;
   private chatboxOwner: object | undefined;
+  /** Components of the open chatbox whose pause button (IF_SETEVENTS bit 0) was turned off: a held box. */
+  private readonly chatboxPauseOff = new Set<number>();
   private presentingChatboxOwner: object | undefined;
   private player: any;
   constructor(player: any) {
@@ -629,6 +642,7 @@ export class PacketSender {
     const previous = this.chatboxGroupId;
     this.chatboxOwner = this.presentingChatboxOwner;
     this.chatboxGroupId = id;
+    this.chatboxPauseOff.clear();
     if (previous >= 0 && previous !== id) this.emitInterfaceClosed(previous);
     // A (re)mounted group starts with its cache text, so resend everything written to it. The
     // client also rewrites some itself (a dialogue's "Click here to continue" becomes "Please
@@ -708,13 +722,7 @@ export class PacketSender {
     id: number,
     actions: Array<string | null | undefined>
   ): PacketSender {
-    const out = new PacketBuilder(125, PacketType.VARIABLE);
-    out.putInt(id);
-    out.put(Math.max(0, Math.min(255, actions?.length ?? 0)));
-    for (const action of actions ?? []) {
-      out.putString(String(action ?? ""));
-    }
-    this.player.getSession().write(out);
+    this.player.getSession().sendClientPacket(encodeWidgetSetActions(id, actions));
     return this;
   }
 
@@ -921,11 +929,11 @@ export class PacketSender {
     return this;
   }
 
-  private resetInterfaceState(): number {
+  private resetInterfaceState(preserveMainInterface = false): number {
     const interfaceId = this.player.getInterfaceId?.() ?? -1;
-    this.releaseInterfaceInventories(interfaceId);
-    if (interfaceId === 12) {
-      this.sendConfig(548, 0).sendVarbit(12393, 0);
+    if (!preserveMainInterface) {
+      this.releaseInterfaceInventories(interfaceId);
+      if (interfaceId === 12) this.sendConfig(548, 0).sendVarbit(12393, 0);
     }
     this.setBusyModal(false);
     getShopManager().close(this.player);
@@ -936,7 +944,7 @@ export class PacketSender {
     this.abortInputPrompt();
     this.player.getDialogueManager?.()?.reset?.();
     this.player.setAttribute?.("destroy-item:pending", -1);
-    this.player.setInterfaceId?.(-1);
+    if (!preserveMainInterface) this.player.setInterfaceId?.(-1);
     this.player.setCreationMenu?.(null);
     this.player.setSearchingBank?.(false);
     this.player.setTeleportInterfaceOpen?.(false);
@@ -961,20 +969,24 @@ export class PacketSender {
     PluginManager.emitCustomEvent("interface:closed", { player: this.player, interfaceId });
   }
 
-  private closeTrackedInterfaces(): boolean {
-    const closable = [...this.subInterfaceTargets.entries()]
-      .filter(([, entry]) => entry.type === 0 || entry.type === 3);
-    const targets = new Set(closable.map(([, entry]) => entry.targetUid));
-    const chatbox = this.chatboxGroupId;
-    const hadChatbox = chatbox >= 0;
-    if (hadChatbox) {
-      targets.add(CHATBOX_MODAL_TARGET_UID);
-      this.chatboxGroupId = -1;
+  private closeTrackedInterfaces(preservedGroupId?: number): boolean {
+    const targets = new Set<number>();
+    for (const [groupId, entry] of this.subInterfaceTargets) {
+      if (groupId !== preservedGroupId && (entry.type === 0 || entry.type === 3)) targets.add(entry.targetUid);
     }
+    const chatbox = this.chatboxGroupId;
+    if (chatbox >= 0 && chatbox !== preservedGroupId) targets.add(CHATBOX_MODAL_TARGET_UID);
     if (targets.size === 0) return false;
+    const closesChatbox = targets.has(CHATBOX_MODAL_TARGET_UID);
+    if (closesChatbox) {
+      this.chatboxGroupId = -1;
+      this.chatboxOwner = undefined;
+    }
     for (const target of targets) this.closeSubInterface(target);
-    if (hadChatbox) this.player.getSession().sendClientPacket(encodeWidgetSetHidden(CHATBOX_MODAL_TARGET_UID, true));
-    if (hadChatbox) this.emitInterfaceClosed(chatbox);
+    if (closesChatbox) {
+      this.player.getSession().sendClientPacket(encodeWidgetSetHidden(CHATBOX_MODAL_TARGET_UID, true));
+      this.emitInterfaceClosed(chatbox);
+    }
     return true;
   }
 
@@ -1018,28 +1030,26 @@ export class PacketSender {
     return groupId === this.chatboxGroupId;
   }
 
+  /** This open chatbox component was sent with its continue turned off (a held box, "" for its text). */
+  public isChatboxPauseOff(uid: number): boolean {
+    return uid >>> 16 === this.chatboxGroupId && this.chatboxPauseOff.has(uid);
+  }
+
   public hasInterruptibleInterface(): boolean {
-    return this.chatboxGroupId >= 0 || [...this.subInterfaceTargets.values()]
-      .some((entry) => entry.type === 0 || entry.type === 3);
+    return this.hasModalInterface();
+  }
+
+  public hasModalInterface(ignoredMainGroupId?: number): boolean {
+    return this.chatboxGroupId >= 0 || [...this.subInterfaceTargets]
+      .some(([groupId, entry]) => groupId !== ignoredMainGroupId && (entry.type === 0 || entry.type === 3));
   }
 
   public getInterruptibleInterfaceOpens(): number {
     return this.interruptibleInterfaceOpens;
   }
 
-  closeInterruptibleInterfaces(): this {
-    const interfaceId = this.resetInterfaceState();
-    const closed = this.closeTrackedInterfaces();
-    this.endBankSearch(interfaceId);
-    this.emitInterfaceClosed(interfaceId);
-    if (closed) {
-      if (interfaceId === 300 || interfaceId === 334 || interfaceId === 335) {
-        this.sendSubInterface((161 << 16) | 79, MAIN_INVENTORY_GROUP_ID, 1);
-      }
-      return this;
-    }
-    if (interfaceId >= 0) this.player.getSession().sendClientPacket(encodeWidgetClose(interfaceId));
-    return this;
+  closeInterruptibleInterfaces(worldInteraction = false): this {
+    return this.sendInterfaceRemoval(worldInteraction);
   }
 
   closeInterface(groupId: number): this {
@@ -1057,7 +1067,17 @@ export class PacketSender {
     return this;
   }
 
-  sendInterfaceRemoval(): this {
+  /** World interactions preserve an opted-in main panel while closing transient interfaces. */
+  sendInterfaceRemoval(worldInteraction = false): this {
+    if (worldInteraction) {
+      const { CustomInterfaceRegistry } = require("../../game/interfaces/CustomInterfaceRegistry") as typeof import("../../game/interfaces/CustomInterfaceRegistry");
+      const groupId = this.player.getInterfaceId?.() ?? -1;
+      if (CustomInterfaceRegistry.get(groupId)?.lifecycle?.persistOnWorldInteraction === true) {
+        this.resetInterfaceState(true);
+        this.closeTrackedInterfaces(groupId);
+        return this;
+      }
+    }
     const interfaceId = this.resetInterfaceState();
     const closed = this.closeTrackedInterfaces();
     this.endBankSearch(interfaceId);
@@ -1747,6 +1767,10 @@ export class PacketSender {
    * ops 11-32 - the bank's op 11 Examine.
    */
   sendInterfaceFlagsRange(uid: number, fromSlot: number, toSlot: number, flags: number, ops?: number): this {
+    if (this.chatboxGroupId >= 0 && uid >>> 16 === this.chatboxGroupId && fromSlot === -1) {
+      if ((flags & 1) !== 0) this.chatboxPauseOff.delete(uid);
+      else this.chatboxPauseOff.add(uid);
+    }
     this.player.getSession().sendClientPacket(ops === undefined
       ? encodeWidgetSetFlagsRange(uid, fromSlot, toSlot, flags)
       : encodeWidgetSetFlagsRangeV2(uid, fromSlot, toSlot, flags, ops));

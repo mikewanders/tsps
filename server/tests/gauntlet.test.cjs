@@ -25,6 +25,7 @@ before(async () => {
   Shared.bind({ core: PluginManager.getCoreApi() });
   // As on a members world, the minigame loads before the quest registration.
   nativeApi = PluginManager.createApi('GauntletQuestEntryTest');
+  require('../plugins/minigames/gauntlet/Equipment.Gauntlet').register(nativeApi);
   require('../plugins/minigames/gauntlet/Lobby.Gauntlet')(nativeApi);
   require('../plugins/quests/quests/SongOfTheElves.Quest')(nativeApi);
   songQuest = require('../plugins/quests/QuestRuntime').questNamed('Song of the Elves');
@@ -142,7 +143,7 @@ Scoreboard.useFile(scoreboardFile);
 
 // Saves are recorded, not written.
 const saves = [];
-PluginManager.getCoreApi().GameConstants.PLAYER_PERSISTENCE = { save: (player) => saves.push(player.getUsername()) };
+PluginManager.getCoreApi().GameConstants.PLAYER_PERSISTENCE = { save: (player) => saves.push(player.getUsername()), flush() {} };
 
 /** A plugin NPC: enough of one for the maze to hold it. */
 function fakeNpc(id, x, y, z) {
@@ -187,6 +188,8 @@ function fakeApi() {
     onShouldDropItemsOnDeath: (handler) => hooks.drops.push(handler),
     onPlayerDeath: (handler) => hooks.death.push(handler),
     onCanTeleport: (handler) => hooks.teleports.push(handler),
+    onPlayerLogout: handler => { (hooks.logout ??= []).push(handler); },
+    onPlayerDisconnect: handler => { (hooks.disconnect ??= []).push(handler); },
     onCanAttack: (handler) => { (hooks.canAttackAll ??= []).push(handler); hooks.canAttack ??= handler; },
     onNpcHitModify: (handler) => { hooks.hitModify = handler; },
     onNpcDeath: (handler) => { hooks.npcDeathHandler = handler; },
@@ -305,9 +308,11 @@ function fakePlayer(name = 'Tester') {
     getQuickPrayers: () => ({ setEnabled() {} }),
     getCombat: () => ({
       reset() {},
+      holdFullStall() { p.storageLocked = true; },
+      releaseFullStall() { p.storageLocked = false; },
       getHitQueue: () => ({ addPendingDamage: (hits) => p.damage.push(...hits.map((hit) => hit.getDamage())) }),
     }),
-    getMovementQueue: () => ({ reset() {} }),
+    getMovementQueue: () => ({ reset() {}, setBlockMovement(blocked) { p.movementBlocked = blocked; } }),
     getDialogueManager: () => ({ startDialogues: (chain) => p.statements.push(chain) }),
     getPacketSender() {
       const sender = {
@@ -358,7 +363,7 @@ test('the Gauntlet Portal in Prifddinas lands two tiles south of where runs end,
   assert.deepEqual([player.getLocation().getX(), player.getLocation().getY(), player.getLocation().getZ()], [3032, 6125, 1]);
 });
 
-test('the entrance turns players away until they have spoken to Bryn, and with items on them', () => {
+test('the entrance requires Bryn and stores carried items before entering', () => {
   bindHooks();
   const player = fakePlayer('Entrant');
   player.setAttribute('quest.song_of_the_elves.stage', songQuest.completionValue);
@@ -369,7 +374,9 @@ test('the entrance turns players away until they have spoken to Bryn, and with i
   assert.equal(hooks.variants[0]({ player, npcId: 9020 }), null, 'only the first time');
   player.inventory.adds(995);
   interact('The Gauntlet', 'Enter', player, null);
-  assert.equal(Run.runOf(player), null, 'nothing may be taken in');
+  assert.ok(Run.runOf(player), 'carried items are accepted and stored');
+  Run.runOf(player).end('exit', { fade: false });
+  assert.equal(player.inventory.getAmount(995), 1, 'the original coins are still carried');
   player.inventory.resetItems();
   interact('The Gauntlet', 'Enter-corrupted', player, null);
   assert.equal(Run.runOf(player), null, 'Corrupted needs a completion first');
@@ -417,6 +424,8 @@ function questEntrant(t, name, complete, errors) {
   // The Corrupted option must already be unlocked to make quest refusal causal.
   player.setAttribute(Run.ATTR_STATS, { completions: { regular: 1, corrupted: 0 } });
   player.setLocation(new Location(3032, 6127, 1));
+  player.setRegistered(true);
+  player.needsPlacement = false;
   return player;
 }
 
@@ -1068,7 +1077,8 @@ function bossRun(name, options = {}) {
 function playerHit(style, amount = 10, bypass = false) {
   const parts = [{ damage: amount, setDamage(value) { this.damage = value; }, getDamage() { return this.damage; } }];
   const type = { melee: CombatType.MELEE, ranged: CombatType.RANGED, magic: CombatType.MAGIC }[style];
-  return { parts, getCombatType: () => type, getHits: () => parts, updateTotalDamage() {}, bypassesProtectionPrayer: () => bypass };
+  return { parts, getCombatType: () => type, getHits: () => parts, updateTotalDamage() {}, bypassesProtectionPrayer: () => bypass,
+    getTotalDamage: () => parts.reduce((sum, part) => sum + part.damage, 0) };
 }
 
 test('the Hunllef waits in its room and fights once the boss phase starts', () => {
@@ -1410,8 +1420,538 @@ test("a chest reward that overflows to the floor keeps its own ground options; o
   }
 });
 
-test('Echo Hunllef skips prep, supplies the Wiki kit and restores exact original slots and metadata on every exit', () => {
-  const Echo=require('../plugins/minigames/gauntlet/Echo.Gauntlet');
+// ------------------------------------------------------------------ the Echo (Leagues VI)
+
+const EchoHunllef = require('../plugins/minigames/gauntlet/EchoHunllef.Gauntlet');
+const EchoRun = require('../plugins/minigames/gauntlet/Echo.Gauntlet');
+
+/** An Echo run past its entry fade: EchoBosses' side answered as it does (1,100 hitpoints). */
+function echoRun(name, { random = seeded(91), complete = null } = {}) {
+  const api = bindHooks(), player = fakePlayer(name), events = [];
+  api.emitCustomEvent = (event, payload) => {
+    events.push({ name: event, payload });
+    if (event === 'echo-boss:configure') {
+      const npc = payload.npc;
+      payload.configured = true;
+      if (!npc.roles) npc.hitpoints = 1100;
+      npc.getMaxHitpoints = () => 1100;
+      npc.graphics ??= [];
+      npc.performGraphic = (graphic) => npc.graphics.push(graphic.getId?.() ?? graphic.id);
+      npc.roles = [...(npc.roles ?? []), payload.role];
+    }
+    if (event === 'echo-boss:completed') complete?.(payload);
+  };
+  const run = Run.startRun(player, { corrupted: true, random, echo: { token: `${name}-token` } });
+  ticks(3);
+  const fight = run.hunllef;
+  fight.accurate = () => true;
+  fight.turnOffPrayers = (target) => target.prayers.fill(false);
+  return { api, player, run, fight, events };
+}
+const echoIds = () => EchoHunllef.ids();
+/** The arena tile of a loop step. */
+const loopTile = (fight, step) => fight.arenaTile(...EchoHunllef.LOOP[step % EchoHunllef.LOOP.length]);
+
+test('Echo Hunllef: the player arrives at the boss room door with the Echo kit, the fight waits for the barrier', () => {
+  const sides = new Set();
+  for (let seed = 1; seed <= 40 && sides.size < 4; seed++) {
+    const { player, run, fight } = echoRun(`EchoArrive${seed}`, { random: seeded(seed * 7919) });
+    try {
+      assert.equal(run.stage, 'prep', 'no preparation, but the fight starts at the barrier');
+      assert.ok(player.messages.includes('You enter the Gauntlet.'));
+      assert.ok(!player.interfaces.includes(Shared.INTERFACE.TIMER), 'no preparation timer');
+      const start = run.map.room(run.map.start.x, run.map.start.y), corner = run.map.roomTile(start, 0, 0);
+      const at = [player.getLocation().getX() - corner.getX(), player.getLocation().getY() - corner.getY()];
+      const dx = 3 - run.map.start.x, dy = 3 - run.map.start.y;
+      sides.add(`${dx},${dy}`);
+      // Live: the start room's tile at the door, 7 along and 1 in from the boss room's side.
+      assert.deepEqual(at, [dx > 0 ? 14 : dx < 0 ? 1 : 7, dy > 0 ? 14 : dy < 0 ? 1 : 7]);
+      const kit = Items.MODES.corrupted;
+      assert.equal(player.equipment.slots[3].id, kit.halberd[2], 'the halberd is wielded');
+      assert.deepEqual([0, 4, 7].map((slot) => player.equipment.slots[slot].id), [kit.helm[2], kit.body[2], kit.legs[2]]);
+      const fish = Items.SHARED.paddlefish;
+      assert.deepEqual(player.inventory.slots.slice(0, 19).map((slot) => slot?.id),
+        [kit.bow[2], fish, fish, I.EGNIOL_POTION_4_, kit.staff[2], fish, fish, I.EGNIOL_POTION_4_, I.CRYSTAL_DAGGER_PERFECTED_, ...Array(10).fill(fish)]);
+      assert.ok(fight.npc.animations.includes(echoIds().seqs.spawn), 'it rises as the player arrives');
+    } finally {
+      run.end('exit');
+    }
+  }
+  assert.equal(sides.size, 4, 'the start room can be on any side');
+});
+
+test('Echo Hunllef: 5 ticks in it prays against everything and the first orange tornado walks the loop', () => {
+  const { run, fight } = echoRun('EchoTriple');
+  try {
+    while (fight.ticks < 4) ticks(1);
+    assert.notEqual(fight.npc.headIcon, EchoHunllef.HEAD_ICON_ALL);
+    ticks(1);
+    assert.equal(fight.ticks, 5);
+    assert.equal(fight.npc.headIcon, EchoHunllef.HEAD_ICON_ALL, 'the triple prayer on its 5th tick');
+    assert.equal(fight.orange.length, 1);
+    assert.equal(fight.orange[0].npc.id, echoIds().npcs.orange);
+    const step = fight.orange[0].step;
+    ticks(3);
+    assert.ok(fight.orange[0].npc.getLocation().equals(loopTile(fight, step + 3)), 'a step a tick along the loop');
+    assert.equal(fight.attacks, 0, 'no attacks before the barrier');
+    // Its triple prayer stops everything but prayer penetration.
+    const blocked = playerHit('ranged', 20), pierced = playerHit('magic', 20, true);
+    fight.onHit(blocked); fight.onHit(pierced);
+    assert.equal(blocked.parts[0].damage, 0);
+    assert.equal(pierced.parts[0].damage, 20);
+    assert.equal(fight.triple, true, 'still praying all three');
+  } finally {
+    run.end('exit');
+  }
+});
+
+test("Echo Hunllef: Crystalline Severance takes its prayer down; its hits land, and the player's next attack sets its prayer", () => {
+  const { player, run, fight } = echoRun('EchoSever');
+  try {
+    while (fight.ticks < 5) ticks(1);
+    run.startBossPhase();
+    const melee = { type: () => CombatType.MELEE }, magic = { type: () => CombatType.MAGIC };
+    // The special's own swing starts while it still prays all three.
+    EchoRun.attackStarted({ attacker: player, target: fight.npc, method: melee });
+    EchoRun.sever({ target: fight.npc });
+    assert.equal(fight.triple, false);
+    assert.equal(fight.protecting, null, 'the special itself sets nothing');
+    assert.equal(fight.npc.headIcon, -1);
+    assert.ok(fight.npc.graphics.includes(echoIds().spotanims.severance), 'the lightning strike');
+    for (const amount of [12, 9]) {
+      const hit = playerHit('melee', amount);
+      fight.onHit(hit);
+      assert.equal(hit.parts[0].damage, amount, "the special's two hits land");
+    }
+    EchoRun.attackStarted({ attacker: player, target: fight.npc, method: magic });
+    assert.equal(fight.protecting, 'magic', "it prays against the next attack's style as it starts");
+    assert.equal(fight.npc.headIcon, Hunllef.HEAD_ICON.magic);
+    const next = playerHit('magic', 15);
+    fight.onHit(next);
+    assert.equal(next.parts[0].damage, 0, 'so that attack does nothing');
+    for (let i = 0; i < 6; i++) fight.onHit(playerHit('ranged', 1));
+    assert.equal(fight.protecting, 'ranged', 'and switches every 6th off-prayer hit as normal');
+  } finally {
+    run.end('exit');
+  }
+});
+
+test('Echo Hunllef: its shots leave from its tile nearest the player, landing 5 cycles a tile from there', () => {
+  const { player, run, fight } = echoRun('EchoShots');
+  try {
+    const corner = fight.npc.getLocation();
+    player.moveTo(corner.transform(2, -3));
+    assert.ok(fight.shotSource(player).equals(corner.transform(2, 0)), 'the middle of its south side');
+    assert.equal(fight.shotDistance(player), 3);
+    player.moveTo(corner.transform(-2, 7));
+    assert.ok(fight.shotSource(player).equals(corner.transform(0, 4)), 'its north-west corner');
+    assert.equal(fight.shotDistance(player), 3);
+  } finally {
+    run.end('exit');
+  }
+});
+
+test('Echo Hunllef: the prayer-disabling attack opens a Magic run after a plain Ranged run, never after the inversion', () => {
+  const { player, run, fight } = echoRun('EchoDisable');
+  try {
+    run.startBossPhase();
+    fight.nextAttack = Infinity; fight.nextSummon = Infinity;
+    const kinds = [];
+    const spy = (name) => { const real = fight[name].bind(fight); fight[name] = (p) => { kinds.push(name); return real(p); }; };
+    for (const name of ['standardAttack', 'disablingAttack', 'inversion']) spy(name);
+    // A plain 4th Ranged attack (0.7 is above 2/3), then 0.5: below the first Magic attack's chance.
+    fight.style = 'ranged'; fight.attacks = 3; fight.random = () => 0.7;
+    fight.attack(player); fight.random = () => 0.5; fight.attack(player);
+    assert.deepEqual(kinds, ['standardAttack', 'disablingAttack']);
+    kinds.length = 0;
+    fight.style = 'ranged'; fight.attacks = 3; fight.random = () => 0.1;
+    fight.attack(player); fight.attack(player);
+    assert.deepEqual(kinds, ['inversion', 'standardAttack'], 'after the inversion its first Magic attack is a plain one');
+    assert.equal(fight.disableChance(1), 0.12, 'later in a run now and then');
+  } finally {
+    run.end('exit');
+  }
+});
+
+test('Echo Hunllef: an attack every 4 ticks from 3 after the barrier, two shots and two hits; the switch adds a tick', () => {
+  const { player, run, fight } = echoRun('EchoCycle', { random: () => 0.9 });
+  try {
+    fight.nextSummon = Infinity;
+    run.startBossPhase();
+    const at = [];
+    let last = fight.attacks;
+    for (let tick = 1; tick <= 40; tick++) {
+      ticks(1);
+      if (fight.attacks !== last) { at.push(tick); last = fight.attacks; }
+    }
+    assert.deepEqual(at.slice(0, 9), [3, 7, 11, 15, 20, 24, 28, 32, 37]);
+    assert.ok(fight.npc.animations.includes(echoIds().seqs.toMagic), 'the transition to Magic');
+    assert.ok(fight.npc.animations.includes(echoIds().seqs.toRanged), 'and back');
+    assert.ok(player.damage.length >= 14, `two hits per attack (${player.damage.length})`);
+  } finally {
+    run.end('exit');
+  }
+});
+
+test('Echo Hunllef: in perfected armour each hit is up to 35, or 7 against the right prayer, which needs two accuracy rolls', () => {
+  const { player, run, fight } = echoRun('EchoCaps');
+  try {
+    assert.equal(fight.attackCap(true, 3, 'ranged'), 7);
+    assert.equal(fight.attackCap(true, 3, 'magic'), 7);
+    assert.equal(fight.attackCap(false, 3, 'ranged'), 35);
+    assert.equal(fight.attackCap(false, 0, 'ranged'), 85, "the Wiki's max hit, unarmoured");
+    run.startBossPhase();
+    fight.nextAttack = Infinity;
+    player.prayers[PrayerHandler.PROTECT_FROM_MISSILES] = true;
+    fight.random = () => 0.999;
+    fight.style = 'ranged';
+    player.damage.length = 0;
+    fight.standardAttack(player);
+    ticks(4);
+    assert.deepEqual(player.damage, [7, 7]);
+    // Prayed: a second roll; unprayed: one.
+    let rolls = 0;
+    fight.accurate = () => { rolls++; return rolls % 2 === 1; };
+    fight.hitPlayer(player, 'ranged', true, 3);
+    assert.equal(rolls, 2, 'two rolls against the right prayer');
+    assert.equal(player.damage.at(-1), 0, 'the second missed, so nothing');
+    rolls = 0;
+    fight.hitPlayer(player, 'ranged', false, 3);
+    assert.equal(rolls, 1, 'one roll otherwise');
+    assert.equal(player.damage.at(-1), 35);
+  } finally {
+    run.end('exit');
+  }
+});
+
+test('Echo Hunllef: the 4th Ranged attack is half the time the inversion; it only hurts a praying player: up to 35, 25-30 prayer', () => {
+  const { player, run, fight } = echoRun('EchoInvert');
+  try {
+    run.startBossPhase();
+    fight.nextAttack = Infinity; fight.nextPattern = Infinity;
+    const drained = [];
+    player.getSkillManager = () => ({ decreaseCurrentLevel: (skill, amount) => drained.push(amount) });
+    fight.random = () => 0.4;
+    fight.style = 'ranged'; fight.attacks = 3; fight.nextSummon = Infinity;
+    player.prayers[PrayerHandler.PROTECT_FROM_MAGIC] = true;
+    player.damage.length = 0;
+    fight.attack(player);
+    fight.nextAttack = Infinity;
+    assert.equal(fight.style, 'magic', 'the 4th of the Ranged attacks');
+    ticks(3);
+    assert.equal(player.damage.length, 1);
+    assert.ok(player.damage[0] >= 19 && player.damage[0] <= 35, `up to 35, got ${player.damage[0]}`);
+    assert.equal(drained.length, 1);
+    assert.ok(drained[0] >= 25 && drained[0] <= 30, `25-30 prayer, got ${drained[0]}`);
+    assert.equal(player.prayers[PrayerHandler.PROTECT_FROM_MAGIC], false, 'prayers off');
+    assert.ok(player.messages.includes('<col=ef1020>Your sacred connection is painfully severed!</col>'));
+    // Unprayed it does nothing.
+    player.damage.length = 0; player.messages.length = 0;
+    fight.inversion(player);
+    ticks(3);
+    assert.deepEqual(player.damage, [0]);
+    assert.ok(!player.messages.some((m) => m.includes('severed')));
+    // The other half it is a normal attack.
+    fight.random = () => 0.6;
+    fight.style = 'ranged'; fight.attacks = 3;
+    player.damage.length = 0;
+    fight.attack(player);
+    fight.nextAttack = Infinity;
+    ticks(3);
+    assert.equal(player.damage.length, 2, 'a normal two-hit attack otherwise');
+  } finally {
+    run.end('exit');
+  }
+});
+
+test("Echo Hunllef: at 75%, 50% and 25% it prays all three again at the player's next attack, and an orange tornado joins the loop", () => {
+  const { player, run, fight } = echoRun('EchoThresholds');
+  try {
+    while (fight.ticks < 5) ticks(1);
+    run.startBossPhase();
+    fight.nextSummon = Infinity;
+    const magic = { type: () => CombatType.MAGIC };
+    const spacing = [];
+    for (const [hp, expected] of [[835, 2], [560, 3], [285, 4]]) {
+      fight.triple = false; fight.protecting = 'magic';
+      fight.npc.hitpoints = hp;
+      const hit = playerHit('ranged', 10);
+      fight.onHit(hit);
+      fight.npc.hitpoints -= hit.parts[0].damage;
+      ticks(2);
+      assert.equal(fight.triple, false, `${hp}: not on the hit that crosses`);
+      EchoRun.attackStarted({ attacker: player, target: fight.npc, method: magic });
+      assert.equal(fight.triple, true, 'at the next attack');
+      assert.ok(fight.npc.animations.at(-1) === echoIds().seqs.spawn);
+      assert.equal(fight.nextAttack - fight.ticks, 6, 'its next attack 6 ticks later');
+      assert.equal(fight.orange.length, expected - 1, 'the tornado comes a tick after');
+      ticks(1);
+      assert.equal(fight.orange.length, expected);
+      spacing.push((fight.orange[expected - 1].step - fight.orange[0].step + 88) % 88);
+    }
+    assert.deepEqual(spacing, [44, 66, 22], 'four end up evenly spaced');
+    fight.npc.hitpoints = 100;
+    fight.onHit(playerHit('ranged', 1));
+    EchoRun.attackStarted({ attacker: player, target: fight.npc, method: magic });
+    ticks(2);
+    assert.equal(fight.orange.length, 4, 'no more after the third');
+  } finally {
+    run.end('exit');
+  }
+});
+
+test("Echo Hunllef: a thrall's damage doesn't set a threshold off; the player's next hit does", () => {
+  const { player, run, fight } = echoRun('EchoThrall');
+  try {
+    while (fight.ticks < 5) ticks(1);
+    run.startBossPhase();
+    fight.triple = false; fight.protecting = 'magic'; fight.nextSummon = Infinity;
+    const thrall = { isPlayer: () => false };
+    const minion = { ...playerHit('ranged', 300), getAttacker: () => thrall };
+    fight.onHit(minion);
+    fight.npc.hitpoints -= 300;
+    EchoRun.attackStarted({ attacker: player, target: fight.npc, method: { type: () => CombatType.RANGED } });
+    assert.equal(fight.triple, false, 'below 75% from a thrall alone: nothing');
+    fight.onHit(playerHit('ranged', 1));
+    EchoRun.attackStarted({ attacker: player, target: fight.npc, method: { type: () => CombatType.RANGED } });
+    assert.equal(fight.triple, true, "the player's own hit counts");
+    // One hit past two thresholds: one re-prayer, two orange tornadoes.
+    fight.triple = false; fight.npc.hitpoints = 560;
+    const big = playerHit('ranged', 400);
+    fight.onHit(big);
+    fight.npc.hitpoints -= 400;
+    const before = fight.orange.length;
+    EchoRun.attackStarted({ attacker: player, target: fight.npc, method: { type: () => CombatType.RANGED } });
+    ticks(2);
+    assert.equal(fight.orange.length - before, 2);
+  } finally {
+    run.end('exit');
+  }
+});
+
+test('Echo Hunllef: with its triple prayer still up a threshold only adds the orange tornado (Wiki: "if this prayer has been disabled")', () => {
+  const { player, run, fight } = echoRun('EchoStillUp');
+  try {
+    while (fight.ticks < 5) ticks(1);
+    run.startBossPhase();
+    fight.nextSummon = Infinity;
+    assert.equal(fight.triple, true);
+    fight.npc.hitpoints = 830;
+    fight.onHit(playerHit('magic', 10, true));
+    fight.npc.hitpoints -= 10;
+    const before = fight.npc.animations.length, next = fight.nextAttack, oranges = fight.orange.length;
+    EchoRun.attackStarted({ attacker: player, target: fight.npc, method: { type: () => CombatType.MAGIC } });
+    ticks(1);
+    assert.equal(fight.npc.animations.slice(before).includes(echoIds().seqs.spawn), false, 'no re-prayer animation');
+    assert.equal(fight.nextAttack, next, 'its attacks keep their time');
+    assert.equal(fight.orange.length, oranges + 1, 'the tornado still joins');
+  } finally {
+    run.end('exit');
+  }
+});
+
+test('Echo Hunllef: the nodes light nothing in the Echo: there is only the Hunllef', () => {
+  const { player, run } = echoRun('EchoNodes');
+  try {
+    player.inventory.adds(Run.items().corrupted.sceptre, 1);
+    const start = run.map.room(run.map.start.x, run.map.start.y);
+    const side = GauntletMap.SIDES.find((s) => !run.map.room(start.gridX + s.dx, start.gridY + s.dy)?.special);
+    const next = run.map.room(start.gridX + side.dx, start.gridY + side.dy);
+    const node = run.map.getTemplateObjects(run.map.roomTile(start, side.dx > 0 ? 15 : side.dx < 0 ? 0 : 7, side.dy > 0 ? 15 : side.dy < 0 ? 0 : 7))[0]
+      ?? { getLocation: () => run.map.roomTile(start, 7, 7), getDefinition: () => null, getFace: () => 0 };
+    hooks.objects.Node.Light({ player, object: node, objectId: 0 });
+    assert.equal(next.lit, false, 'the maze stays dark');
+    assert.ok(player.messages.includes('There is only the echo hunllef in this Gauntlet. It awaits you.'));
+  } finally {
+    run.end('exit');
+  }
+});
+
+test('Echo Hunllef: tornadoes hurt a player who ended the last tick on their tile: orange as a Corrupted tornado, prayer off; its own 5-10', () => {
+  const { player, run, fight } = echoRun('EchoTornado');
+  try {
+    while (fight.ticks < 5) ticks(1);
+    run.startBossPhase();
+    fight.nextAttack = Infinity; fight.nextPattern = Infinity; fight.nextSummon = Infinity;
+    player.prayers[PrayerHandler.PROTECT_FROM_MISSILES] = true;
+    // Where the orange tornado will step to this tick: no hit yet.
+    player.moveTo(loopTile(fight, fight.orange[0].step + 1));
+    player.damage.length = 0;
+    ticks(1);
+    assert.deepEqual(player.damage, [], 'not on the tick it steps onto the player');
+    ticks(1);
+    assert.equal(player.damage.length, 1, 'but on the next');
+    assert.ok(player.damage[0] >= 7 && player.damage[0] <= 15, `perfected armour: 7-15 (${player.damage})`);
+    assert.ok(player.graphics.some((g) => g.getId() === echoIds().spotanims.orangeHit));
+    assert.equal(player.prayers[PrayerHandler.PROTECT_FROM_MISSILES], false, 'prayer turned off');
+    player.prayers[PrayerHandler.PROTECT_FROM_MISSILES] = true;
+    player.moveTo(fight.arenaTile(6, 6));
+    for (const [hp, count] of [[1100, 2], [600, 3], [300, 4]]) {
+      fight.thresholds = 3;
+      fight.npc.hitpoints = hp;
+      fight.summonTornadoes(player);
+      assert.ok(fight.npc.animations.includes(echoIds().seqs.summon));
+      const before = fight.tornadoes.length;
+      ticks(2);
+      assert.equal(fight.tornadoes.length, before, 'not yet');
+      ticks(1);
+      assert.equal(fight.tornadoes.length - before, count, `${count} at ${hp}`);
+    }
+    assert.ok(fight.tornadoes.every((t) => t.npc.id === echoIds().npcs.tornado));
+    player.damage.length = 0;
+    player.moveTo(fight.tornadoes[0].npc.getLocation());
+    fight.tickTornadoes(player);
+    assert.ok(player.damage.length >= 1);
+    assert.ok(player.damage.every((d) => d >= 5 && d <= 10), `perfected armour: 5-10 (${player.damage})`);
+    assert.ok(player.graphics.some((g) => g.getId() === echoIds().spotanims.tornadoHit));
+    assert.equal(player.prayers[PrayerHandler.PROTECT_FROM_MISSILES], true, 'prayer stays on');
+    for (let i = 0; i < 25; i++) fight.tickTornadoes(player);
+    assert.equal(fight.tornadoes.length, 0, 'gone after 20 ticks');
+  } finally {
+    run.end('exit');
+  }
+});
+
+test('Echo Hunllef: an orange tile hurts a player who ended the last tick on it, 7-15 in perfected armour', () => {
+  const { player, run, fight } = echoRun('EchoFloorHit');
+  try {
+    while (fight.ticks < 5) ticks(1);
+    run.startBossPhase();
+    fight.nextAttack = Infinity; fight.nextSummon = Infinity; fight.nextPattern = Infinity;
+    fight.orange.length = 0;
+    fight.floor.set('5,5', { x: 5, y: 5, orangeAt: fight.ticks + 1, clearAt: fight.ticks + 3, state: 'blue' });
+    player.moveTo(fight.arenaTile(5, 5));
+    player.damage.length = 0;
+    ticks(1);
+    assert.equal(fight.floor.get('5,5').state, 'orange');
+    assert.deepEqual(player.damage, [], 'not on the tick it turns orange');
+    ticks(1);
+    assert.equal(player.damage.length, 1, 'the tick after');
+    assert.ok(player.damage[0] >= 7 && player.damage[0] <= 15);
+    ticks(1);
+    assert.equal(player.damage.length, 2, 'and on the tick it clears, for the tick before');
+    assert.equal(fight.floor.size, 0);
+    ticks(1);
+    assert.equal(player.damage.length, 2, 'then no more');
+  } finally {
+    run.end('exit');
+  }
+});
+
+test("Echo Hunllef: a summon comes 6-11 attacks in, then every 9-14, never as a style's last attack", () => {
+  for (let seed = 1; seed <= 30; seed++) {
+    const { player, run, fight } = echoRun(`EchoSummon${seed}`, { random: seeded(seed) });
+    try {
+      run.startBossPhase();
+      fight.nextAttack = Infinity;
+      const summons = [];
+      for (let i = 0; i < 60; i++) {
+        const before = fight.npc.animations.length;
+        fight.attack(player);
+        if (fight.npc.animations.slice(before).includes(echoIds().seqs.summon)) summons.push(i + 1);
+      }
+      assert.ok(summons[0] >= 6 && summons[0] <= 11, `first at ${summons[0]}`);
+      for (const n of summons) assert.notEqual(n % 4, 0, `never the 4th of a style (${n})`);
+      for (let i = 1; i < summons.length; i++) assert.ok(summons[i] - summons[i - 1] >= 9 && summons[i] - summons[i - 1] <= 15, `${summons}`);
+    } finally {
+      run.end('exit');
+    }
+  }
+});
+
+test('Echo Hunllef: the floor starts 7 ticks into the fight, each pattern as the last clears, faster by its thirds', () => {
+  const { run, fight } = echoRun('EchoFloor');
+  try {
+    while (fight.ticks < 5) ticks(1);
+    run.startBossPhase();
+    fight.nextAttack = Infinity; fight.nextSummon = Infinity;
+    const started = fight.ticks;
+    while (fight.ticks < started + 6) ticks(1);
+    assert.equal(fight.floor.size, 0);
+    ticks(1);
+    const tiles = [...fight.floor.values()];
+    assert.equal(tiles.length, 36, 'a 6x6 square above two thirds');
+    assert.equal(tiles[0].orangeAt - fight.ticks, 8, 'the first stays crimson 8 ticks');
+    assert.equal(tiles[0].clearAt - tiles[0].orangeAt, 14, 'and orange 14');
+    const sizes = (phase) => [...new Set(EchoHunllef.PATTERNS[phase].map((p) => p.length))].sort((a, b) => a - b);
+    assert.deepEqual(sizes(0), [36]);
+    assert.deepEqual(sizes(1), [36, 48, 72]);
+    assert.deepEqual(sizes(2), [36, 52, 64, 80]);
+    for (const [hp, warn, orange] of [[1100, 7, 10], [700, 5, 10], [300, 3, 6]]) {
+      fight.npc.hitpoints = hp; fight.thresholds = 3;
+      fight.floor.clear(); fight.nextPattern = fight.ticks + 1;
+      ticks(1);
+      const tile = [...fight.floor.values()][0];
+      assert.equal(tile.orangeAt - fight.ticks, warn, `${hp}: crimson ${warn}`);
+      assert.equal(tile.clearAt - tile.orangeAt, orange, `${hp}: orange ${orange}`);
+      assert.equal(fight.nextPattern, tile.clearAt, 'the next pattern starts as it clears');
+    }
+  } finally {
+    run.end('exit');
+  }
+});
+
+test('Echo Hunllef: its death plays out over 7 ticks: death form, then the kill and the reward, then the lobby', () => {
+  let completed = 0;
+  const { player, run, fight, events } = echoRun('EchoKill', {
+    complete: (event) => { completed++; event.queueReward([{ itemId: I.CORRUPTED_SCEPTRE, amount: 1 }]); },
+  });
+  run.startBossPhase();
+  fight.nextAttack = Infinity;
+  fight.npc.hitpoints = 0;
+  ticks(1);
+  assert.ok(fight.npc.animations.includes(echoIds().seqs.dying), 'the first part on the killing hit');
+  // The engine's death delay (3 ticks) ends in the death hook.
+  ticks(2);
+  const event = { npc: fight.npc, npcId: fight.npc.getId(), killer: player, remains: null };
+  hooks.npcDeathHandler(event);
+  assert.equal(fight.npc.transform, echoIds().npcs.death);
+  assert.ok(fight.npc.roles.includes('death'), 'dressed in the Echo death form');
+  assert.ok(fight.npc.animations.includes(echoIds().seqs.dead));
+  assert.deepEqual(event.remains, { ticks: 3 }, 'it stays 3 more ticks');
+  assert.equal(completed, 0, 'not counted yet');
+  ticks(1);
+  assert.equal(run.stage, 'ended');
+  assert.equal(completed, 1);
+  assert.ok(player.messages.some((m) => m.startsWith('Corrupted challenge duration:')));
+  assert.ok(!player.messages.includes('Your reward awaits you in the nearby chest.'), 'said in the lobby');
+  assert.notEqual(player.getLocation().getX(), 3032, 'still in the arena while the screen fades');
+  const orange = fight.orange[0].npc, step = fight.orange[0].step;
+  ticks(1);
+  assert.equal(fight.orange[0]?.step, (step + 1) % 88, 'the orange tornadoes walk on through the fade');
+  ticks(2);
+  assert.equal(orange.removed, true, 'and go as the player leaves');
+  assert.equal(player.getLocation().getX(), 3032, 'in the lobby');
+  assert.ok(player.messages.includes('Your reward awaits you in the nearby chest.'));
+  assert.equal(Rewards.waitingReward(player).echoDrops.length, 1);
+  assert.equal(Run.runOf(player), null);
+  assert.ok(events.filter((e) => e.name === 'echo-boss:completed').length === 1);
+});
+
+test('Echo Hunllef: logging out while the kill fades still finishes the leave', () => {
+  const { player, run, fight } = echoRun('EchoKillLogout', { complete: (event) => event.queueReward([]) });
+  run.startBossPhase();
+  fight.npc.hitpoints = 0;
+  ticks(1);
+  hooks.npcDeathHandler({ npc: fight.npc, npcId: fight.npc.getId(), killer: player, remains: null });
+  ticks(1);
+  assert.equal(run.stage, 'ended');
+  EchoRun.logout({ player });
+  assert.equal(Run.runOf(player), null);
+  assert.equal(player.getAttribute(EchoRun.ESCROW_ATTRIBUTE), null, 'originals back');
+});
+
+test('Echo Hunllef: dying in it ends the run and returns the originals', () => {
+  const { player, run } = echoRun('EchoDeath');
+  run.startBossPhase();
+  for (const hook of hooks.death) hook({ player });
+  assert.equal(Run.runOf(player), null);
+  assert.ok(!player.messages.includes('Oh dear, you are dead!'), 'the death says it once, not the run');
+  assert.equal(player.inventory.contains(I.CRYSTAL_DAGGER_PERFECTED_), false, 'the kit is gone');
+});
+
+test('Echo Hunllef restores exact original slots and metadata on every exit', () => {
+  const Echo=EchoRun;
   for(const reason of ['exit','death','logout','left','completed']) {
     const api=bindHooks(),player=fakePlayer(`Echo${reason}`),events=[];
     player.inventory.slots[3]={id:995,amount:123,meta:{owner:'original'}};
@@ -1419,20 +1959,14 @@ test('Echo Hunllef skips prep, supplies the Wiki kit and restores exact original
     const originalInventory=Echo.snapshot(player.inventory),originalEquipment=Echo.snapshot(player.equipment);
     api.emitCustomEvent=(name,event)=>{
       events.push(name);
-      if(name==='echo-boss:configure') {event.configured=true;event.npc.hitpoints=1000;event.npc.getMaxHitpoints=()=>1000;event.npc.getCurrentDefinition=()=>({getAttackSpeed:()=>5,getMaxHit:()=>85});}
+      if(name==='echo-boss:configure') {event.configured=true;event.npc.hitpoints=1100;event.npc.getMaxHitpoints=()=>1100;}
       if(name==='echo-boss:completed'){event.queueReward([{itemId:I.CORRUPTED_SCEPTRE,amount:1}]);messagesBeforeCompleted=[...player.messages];}
     };
     let messagesBeforeCompleted=null;
     const run=Run.startRun(player,{corrupted:true,random:seeded(91),echo:{token:'fixture-token'}});
     assert.ok(player.getAttribute(Echo.ESCROW_ATTRIBUTE),'original gear saved before fade/kit');
-    ticks(3);assert.equal(run.stage,'boss');assert.equal(run.prepLeft,750,'no preparation timer ran');
-    assert.equal(run.hunllef.attackCap(false,0),85,'Wiki Echo base hit applies');
-    assert.equal(run.hunllef.attackCap(true,3),10,'normal perfected armour/prayer ratio is retained');
-    assert.equal(player.inventory.getAmount(Items.SHARED.paddlefish),14);
-    assert.equal(player.inventory.getAmount(I.EGNIOL_POTION_4_),2);
-    assert.equal(player.equipment.contains(Items.MODES.corrupted.helm[2]),true);
-    assert.equal(player.inventory.contains(I.CRYSTAL_DAGGER_PERFECTED_),true);
-    run.end(reason);
+    ticks(3);run.startBossPhase();
+    run.end(reason);ticks(4);
     assert.deepEqual(Echo.snapshot(player.inventory),originalInventory);
     assert.deepEqual(Echo.snapshot(player.equipment),originalEquipment);
     assert.equal(player.getAttribute(Echo.ESCROW_ATTRIBUTE),null);assert.equal(Run.runOf(player),null);
@@ -1440,7 +1974,7 @@ test('Echo Hunllef skips prep, supplies the Wiki kit and restores exact original
     run.end(reason);assert.equal(events.filter(event=>event==='echo-boss:completed').length,reason==='completed'?1:0);
     if(reason==='completed'){
       assert.equal(Rewards.waitingReward(player).echoDrops.length,1);
-      // Live (rsprox.net 1158): the Corrupted times before the Echo kill count, no Corrupted completion count.
+      // Live: the Corrupted times before the Echo kill count, no Corrupted completion count.
       assert.ok(messagesBeforeCompleted.some(m=>/^Corrupted challenge duration: <col=ff0000>.+<\/col> \(new personal best\)\.$/.test(m)),'duration, a shared Corrupted best');
       assert.ok(messagesBeforeCompleted.some(m=>m.startsWith('Preparation time: <col=ff0000>')));
       assert.equal(player.messages.some(m=>m.includes('completion count is')),false,'not a Corrupted completion');
@@ -1478,4 +2012,332 @@ test('Echo Hunllef chest preserves normal corrupted rewards and saved uniques wi
   Rewards.openChest(player,seeded(3));assert.ok(player.inventory.contains(I.CORRUPTED_SCEPTRE)||hooks.ground.includes(I.CORRUPTED_SCEPTRE));
   assert.equal(player.inventory.contains(Rewards.ID.CRYSTAL_SHARD),true);assert.deepEqual(seen,[undefined]);
   assert.equal(Rewards.waitingReward(player),null);Rewards.openChest(player);assert.equal(seen.length,1);
+});
+
+test('Gauntlet entry stores a real player\'s carried slots instead of requiring the bank (#6708)', t => {
+  const errors = [], player = questEntrant(t, 'carried-gauntlet', true, errors);
+  Shared.bind(nativeApi);
+  player.getInventory().setItem(7, new (Shared.core().Item)(995, 120, { original: ['coins'] }));
+  player.getEquipment().setItem(3, new (Shared.core().Item)(1277, 1, { original: 'sword' }));
+  assert.equal(nativeEntrance(player, 1), true);
+  assert.ok(Run.runOf(player), 'the production lobby accepts carried inventory and equipment');
+});
+
+const EquipmentStore = require('../plugins/minigames/gauntlet/Equipment.Gauntlet');
+const drainWrites = () => new Promise(resolve => setImmediate(resolve));
+function pendingPersistence(t) {
+  const constants = Shared.core().GameConstants, original = constants.PLAYER_PERSISTENCE;
+  const writes = [], barriers = [];
+  constants.PLAYER_PERSISTENCE = {
+    save(player) { writes.push({ inventory: EquipmentStore.snapshot(player.getInventory()), equipment: EquipmentStore.snapshot(player.getEquipment()),
+      escrow: JSON.parse(JSON.stringify(player.getAttribute(EquipmentStore.ESCROW_ATTRIBUTE) ?? null)),
+      reward: JSON.parse(JSON.stringify(Rewards.waitingReward(player) ?? null)) }); },
+    flush() { return new Promise((resolve, reject) => barriers.push({ resolve, reject })); },
+  };
+  t.after(() => { constants.PLAYER_PERSISTENCE = original; });
+  return { writes, barriers };
+}
+function originals(player) {
+  return { inventory: EquipmentStore.snapshot(player.getInventory()), equipment: EquipmentStore.snapshot(player.getEquipment()) };
+}
+
+test('normal and corrupted Gauntlet return exact original slots and nested metadata on every exit', () => {
+  for (const corrupted of [false, true]) for (const reason of ['exit', 'death', 'logout', 'left', 'completed']) {
+    bindHooks();
+    const p = fakePlayer(`Stored${corrupted}${reason}`);
+    p.inventory.slots[26] = { id: 995, amount: 54321, meta: { nested: { original: ['coins'] } } };
+    p.equipment.slots[3] = { id: 1277, amount: 1, meta: { original: 9 } };
+    const before = originals(p);
+    const run = Run.startRun(p, { corrupted, random: seeded(8) });
+    ticks(3);
+    assert.equal(p.inventory.contains(995), false);
+    assert.equal(p.equipment.contains(1277), false);
+    assert.equal(p.getAttribute(EquipmentStore.ESCROW_ATTRIBUTE).stored, true);
+    run.end(reason, { fade: false });
+    assert.deepEqual(originals(p), before);
+    assert.equal(p.getAttribute(EquipmentStore.ESCROW_ATTRIBUTE), null);
+    assert.equal(p.storageLocked, false);
+    assert.equal(run.map.isDestroyed(), true);
+    run.end(reason);
+    assert.deepEqual(originals(p), before, 'a second end never duplicates or clears originals');
+  }
+});
+
+test('entry and recovery await durable writes; originals and completion reward share the terminal snapshot', async t => {
+  bindHooks();
+  const p = fakePlayer('DurableGauntlet'); p.inventory.slots[7] = { id: 995, amount: 17, meta: { nested: [1] } };
+  const before = originals(p), io = pendingPersistence(t);
+  const run = Run.startRun(p, { random: seeded(9) });
+  assert.equal(run.stage, 'entering');
+  assert.equal(p.storageLocked, true);
+  assert.deepEqual(originals(p), before, 'save queued, original containers untouched');
+  ticks(4);
+  assert.deepEqual(originals(p), before, 'ticking alone cannot pass the write barrier');
+  io.barriers.shift().resolve(); await drainWrites(); ticks(3);
+  assert.equal(run.stage, 'prep');
+  assert.equal(p.storageLocked, false);
+  assert.equal(p.inventory.contains(995), false);
+  run.end('completed', { fade: false });
+  assert.deepEqual(originals(p), before);
+  assert.equal(p.storageLocked, true, 'restored items remain unavailable while their save is pending');
+  assert.equal(EquipmentStore.has(p), true);
+  const final = io.writes.at(-1);
+  assert.deepEqual(final.inventory, before.inventory);
+  assert.equal(final.escrow, null);
+  assert.ok(final.reward, 'pending completion reward is included in the same durable snapshot');
+  io.barriers.shift().resolve(); await drainWrites();
+  assert.equal(p.storageLocked, false);
+  assert.equal(EquipmentStore.has(p), false);
+});
+
+test('reordering items during the entry write aborts without restoring an older snapshot', async t => {
+  bindHooks();
+  const p = fakePlayer('ChangedEntry'); p.inventory.slots[3] = { id: 995, amount: 8 };
+  const io = pendingPersistence(t), warnings = [];
+  t.mock.method(console, 'warn', (...args) => warnings.push(args));
+  const run = Run.startRun(p, { random: seeded(10) });
+  p.inventory.slots[8] = p.inventory.slots[3]; p.inventory.slots[3] = null;
+  io.barriers.shift().resolve(); await drainWrites(); ticks(3);
+  assert.equal(run.stage, 'ended');
+  assert.equal(p.inventory.slots[8].amount, 8);
+  assert.equal(p.inventory.slots[3], null, 'the pre-clear recovery keeps the actual current containers');
+  assert.equal(p.storageLocked, true);
+  io.barriers.shift().resolve(); await drainWrites();
+  assert.equal(p.storageLocked, false);
+  assert.equal(p.inventory.getAmount(995), 8);
+  assert.equal(warnings.length, 1);
+});
+
+test('failed entry/restore writes keep recovery protected and failed old-session callbacks never enqueue another save', async t => {
+  bindHooks();
+  const warnings = []; t.mock.method(console, 'warn', (...args) => warnings.push(args));
+  const p = fakePlayer('FailedEntry'); p.inventory.slots[2] = { id: 995, amount: 12 };
+  const before = originals(p), io = pendingPersistence(t);
+  const run = Run.startRun(p, { random: seeded(10) });
+  io.barriers.shift().reject(new Error('write failed')); await drainWrites();
+  assert.equal(run.stage, 'ended'); assert.deepEqual(originals(p), before);
+  io.barriers.shift().reject(new Error('recovery write also failed')); await drainWrites();
+  assert.equal(p.storageLocked, true); assert.equal(EquipmentStore.has(p), true);
+  EquipmentStore.recover(p);
+  io.barriers.shift().resolve(); await drainWrites();
+  assert.deepEqual(originals(p), before); assert.equal(p.storageLocked, false);
+
+  const old = fakePlayer('RemovedEntry'); old.inventory.slots[4] = { id: 995, amount: 99 };
+  old.isRegistered = () => true;
+  const removed = Run.startRun(old, { random: seeded(11) });
+  old.isRegistered = () => false;
+  const count = io.writes.length;
+  io.barriers.shift().reject(new Error('old-session failure')); await drainWrites();
+  assert.equal(io.writes.length, count, 'removed old player never writes over a later login');
+  assert.equal(removed.map.isDestroyed(), true); assert.equal(Run.runOf(old), null);
+  assert.equal(old.inventory.getAmount(995), 99);
+});
+
+test('disconnect during either entry or exit fade restores originals once and cannot run a late kit replacement', () => {
+  for (const exit of [false, true]) {
+    bindHooks(); const p = fakePlayer(`Fade${exit}`);
+    p.inventory.slots[5] = { id: 995, amount: 40 }; const before = originals(p);
+    const run = Run.startRun(p, { random: seeded(4) });
+    if (exit) { ticks(3); run.end('exit'); assert.equal(Run.runOf(p), run); }
+    assert.equal(p.storageLocked, true);
+    for (const handler of hooks.disconnect) handler({ player: p });
+    assert.equal(Run.runOf(p), null);
+    assert.deepEqual(originals(p), before);
+    ticks(4);
+    assert.deepEqual(originals(p), before);
+    assert.equal(p.storageLocked, false);
+  }
+});
+
+test('save-shaped stored and legacy Echo equipment recover; malformed rows never discard current items', () => {
+  bindHooks(); const p = fakePlayer('SavedEquipment');
+  p.inventory.slots[21] = { id: 995, amount: 22, meta: { tree: { a: [2] } } };
+  const before = originals(p);
+  const record = JSON.parse(JSON.stringify({ version: 1, stored: true, ...before }));
+  p.inventory.resetItems(); p.inventory.adds(I.CRYSTAL_AXE_3);
+  p.setAttribute(EquipmentStore.ESCROW_ATTRIBUTE, record);
+  EquipmentStore.recover(p); assert.deepEqual(originals(p), before);
+  p.setAttribute(EquipmentStore.LEGACY_ECHO_ATTRIBUTE, { version: 1, ...before });
+  p.inventory.resetItems(); EquipmentStore.recover(p); assert.deepEqual(originals(p), before);
+  for (const invalid of [false, 0, '', { id: 995, amount: 0 }, { id: 9999999, amount: 1 }]) {
+    const broken = JSON.parse(JSON.stringify(record)); broken.inventory[1] = invalid;
+    p.setAttribute(EquipmentStore.ESCROW_ATTRIBUTE, broken);
+    assert.equal(EquipmentStore.recover(p), true);
+    assert.deepEqual(originals(p), before);
+    assert.equal(p.getAttribute(EquipmentStore.ESCROW_ATTRIBUTE), broken);
+    assert.equal(p.storageLocked, true);
+  }
+  p.setAttribute(EquipmentStore.ESCROW_ATTRIBUTE, record); EquipmentStore.recover(p);
+});
+
+test('native queued bank, worn, drag and trade packets cannot transfer stored items; a legacy reorder safely cancels entry', async t => {
+  const { PlayerSession } = require('../dist/net/PlayerSession');
+  const { ClientConnection } = require('../dist/net/NetworkBuilder');
+  const channel = { kind: 'test', remoteAddress: '127.0.0.1', isOpen: () => true, send: () => true, close() {}, onData() {}, onError() {}, onClose() {} };
+  const session = new PlayerSession(channel), p = new Player(session), connection = new ClientConnection(channel);
+  connection.player = p; session.setPlayer(p);
+  p.setIndex(1700); p.setUsername('native-gauntlet'); p.setRegistered(true);
+  songQuest.setStage(p, songQuest.completionValue);
+  p.setAttribute(Lobby.ATTR_SPOKEN_TO_BRYN, true);
+  p.setAttribute(Run.ATTR_STATS, { completions: { regular: 1, corrupted: 0 } });
+  p.setLocation(new Location(3032, 6127, 1)); p.needsPlacement = false;
+  p.getInventory().setItem(7, new (Shared.core().Item)(995, 120, { original: ['coins'] }));
+  p.getEquipment().setItem(3, new (Shared.core().Item)(1277, 1, { original: 'sword' }));
+  Shared.bind(nativeApi); Run.sendCompletionVarp(p);
+  t.after(() => { Run.runOf(p)?.end('logout', { fade: false }); TaskManager.cancelTasks(p); p.setRegistered(false); });
+  const io = pendingPersistence(t), before = originals(p), warnings = [];
+  t.mock.method(console, 'warn', (...args) => warnings.push(args));
+  const loc = Shared.core().MapObjects.get(37340, new Location(3032, 6128, 1), null);
+  assert.ok(loc, 'the actual entrance multiloc is in the cache map');
+  assert.equal(ObjectDefinition.forPlayer(loc.getId(), p).id, 36084);
+  await connection.dispatch([{ type: 'object_option', id: 36084, x: 3032, y: 6128, clickType: 1 }]);
+  connection.processTurnPackets();
+  for (let i = 0; i < 12 && !Run.runOf(p); i++) {
+    TaskManager.process(); const mq = p.getMovementQueue(); mq.beginCycle(); if (mq.hasPendingWork()) mq.process();
+    TaskManager.processWalkTo(p.getIndex());
+  }
+  const run = Run.runOf(p); assert.ok(run, 'actual ClientConnection -> object packet -> route -> lobby entry');
+  assert.equal(p.getCombat().isHeldStall(), true);
+  assert.equal(Shared.core().Bank.isOpen(p), false);
+  await connection.dispatch([
+    { type: 'bank_deposit_inventory' }, { type: 'bank_deposit_equipment' },
+    { type: 'bank_move', from: 0, to: 1, mode: 'swap' },
+    { type: 'widget_action', groupId: 387, childId: 15, widgetId: (387 << 16) | 15, slot: 3, itemId: 1277, buttonNum: 1 },
+    { type: 'widget_drag', sourceWidgetId: 3214, sourceSlot: 7, targetWidgetId: 3214, targetSlot: 8 },
+    { type: 'trade_action', action: 'offer', itemId: 995, quantity: 120, slot: 7 },
+    { type: 'inventory_action', widgetId: 149 << 16, slot: 7, itemId: 995, option: 'Drop', optionIndex: 5 },
+  ]);
+  connection.processTurnPackets();
+  assert.deepEqual(originals(p), before, 'stale transfer packets move neither original container');
+  assert.equal(p.getBanks().some(bank => bank && (bank.getAmount(995) || bank.getAmount(1277))), false);
+  await connection.dispatch([{ type: 'inventory_move', widgetId: 3214, from: 7, to: 8 }]); connection.processTurnPackets();
+  assert.equal(p.getInventory().getItems()[8].getAmount(), 120, 'legacy inventory reorder changes slots only');
+  io.barriers.shift().resolve(); await drainWrites(); ticks(3);
+  assert.equal(run.stage, 'ended', 'entry revalidation catches the changed container');
+  assert.equal(p.getInventory().getItems()[8].getAmount(), 120);
+  assert.equal(p.getInventory().getItems()[7].getId(), -1, 'recovery does not re-create the old slot');
+  await connection.dispatch([{ type: 'inventory_move', widgetId: 3214, from: 8, to: 9 }]); connection.processTurnPackets();
+  io.barriers.shift().resolve(); await drainWrites();
+  assert.equal(p.getCombat().isHeldStall(), true, 'a recovery-time reorder waits for its own save');
+  assert.equal(io.writes.at(-1).inventory[9].amount, 120);
+  io.barriers.shift().resolve(); await drainWrites();
+  assert.equal(p.getCombat().isHeldStall(), false);
+  assert.equal(p.getInventory().getAmount(995), 120);
+  assert.equal(warnings.length, 1);
+});
+
+test('pre-snapshot entry errors preserve carried items and release the allocated map without a transfer lock', t => {
+  bindHooks(); const p = fakePlayer('PreSnapshotFailure'); p.inventory.slots[3] = { id: 995, amount: 33 };
+  p.getStatus = () => Shared.core().PlayerStatus.TRADING;
+  const before = originals(p);
+  assert.throws(() => Run.startRun(p, { random: seeded(3) }), /Finish trading/);
+  assert.deepEqual(originals(p), before);
+  assert.equal(Run.runOf(p), null);
+  assert.equal(EquipmentStore.has(p), false);
+  assert.equal(p.storageLocked === true, false);
+});
+
+test('real JSON writes preserve original gear and the recovery record across a fresh backend and player', async t => {
+  const plugin = require('../plugins/persistence/JsonPlayerPersistence.plugin');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'gauntlet-equipment-'));
+  const oldDirectory = plugin.JsonPlayerPersistence.SAVE_DIRECTORY, oldPersistence = Shared.core().GameConstants.PLAYER_PERSISTENCE;
+  const p = questEntrant(t, 'stored-json', true, []);
+  Shared.bind(nativeApi);
+  p.getInventory().setItem(23, new (Shared.core().Item)(995, 91, { charged: { bits: [1, 2] } }));
+  p.getEquipment().setItem(3, new (Shared.core().Item)(1277, 1, { original: 'sword' }));
+  const before = originals(p);
+  try {
+    plugin.JsonPlayerPersistence.SAVE_DIRECTORY = directory;
+    plugin.register({ getSkillManager: () => Shared.core().SkillManager, setPlayerPersistence: backend => { Shared.core().GameConstants.PLAYER_PERSISTENCE = backend; }, log() {} });
+    const persistence = Shared.core().GameConstants.PLAYER_PERSISTENCE;
+    const run = Run.startRun(p, { random: seeded(18) });
+    await persistence.flush(); await drainWrites();
+    const pendingSave = new plugin.JsonPlayerPersistence().load(p.getUsername());
+    assert.equal(pendingSave.attributes[EquipmentStore.ESCROW_ATTRIBUTE].stored, false);
+    ticks(3);
+    assert.equal(p.getAttribute(EquipmentStore.ESCROW_ATTRIBUTE).stored, true);
+    assert.equal(p.getInventory().contains(995), false);
+    persistence.save(p, 'gauntlet-mid-run'); await persistence.flush();
+    TaskManager.cancelTasks(p); Run.forgetRun(run); run.map.destroy(); p.setRegistered(false); // An interrupted process cannot finish its old fade or write again.
+    const freshBackend = new plugin.JsonPlayerPersistence(), saved = freshBackend.load(p.getUsername());
+    assert.ok(saved.attributes[EquipmentStore.ESCROW_ATTRIBUTE], 'the real backend committed escrow before the kit');
+    assert.equal(saved.attributes[EquipmentStore.ESCROW_ATTRIBUTE].stored, true);
+    const fresh = new Player(null); fresh.setUsername(p.getUsername()); saved.applyToPlayer(fresh);
+    const sender = new Proxy({}, { get: () => () => sender }); fresh.getPacketSender = () => sender;
+    const refreshedWeapons = [], assign = Shared.core().WeaponInterfaceManager.assign;
+    t.mock.method(Shared.core().WeaponInterfaceManager, 'assign', player => {
+      if (player === fresh) refreshedWeapons.push(player.getEquipment().getItems()[3].getId());
+      return assign(player);
+    });
+    EquipmentStore.recover(fresh);
+    await persistence.flush(); await drainWrites();
+    assert.deepEqual(originals(fresh), before);
+    assert.deepEqual(refreshedWeapons, [1277], 'combat interface refresh sees the restored sword, never the temporary kit');
+    assert.equal(fresh.getBonusManager().attackBonus[0], Shared.core().ItemDefinition.forId(1277).getBonuses()[0]);
+    assert.equal(fresh.getCombat().isHeldStall(), false);
+    const committed = new plugin.JsonPlayerPersistence().load(p.getUsername());
+    assert.equal(committed.attributes[EquipmentStore.ESCROW_ATTRIBUTE] ?? null, null);
+    const final = new Player(null); committed.applyToPlayer(final); assert.deepEqual(originals(final), before);
+    await persistence.flush(); await drainWrites();
+  } finally {
+    Shared.core().GameConstants.PLAYER_PERSISTENCE = oldPersistence;
+    plugin.JsonPlayerPersistence.SAVE_DIRECTORY = oldDirectory;
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('native Gauntlet kit retains the selected carried flask, activates it without consuming it, and restores the original on exit', async t => {
+  const { PlayerSession } = require('../dist/net/PlayerSession'), { ClientConnection } = require('../dist/net/NetworkBuilder');
+  const core = PluginManager.getCoreApi(), channel = { kind: 'test', remoteAddress: '127.0.0.1', isOpen: () => true, send: () => true, close() {}, onData() {}, onError() {}, onClose() {} };
+  const session = new PlayerSession(channel), p = new Player(session), connection = new ClientConnection(channel);
+  session.setPlayer(p); connection.player = p;
+  p.setUsername('nativeflask'); p.setLongUsername(core.Misc.stringToLongBigInt(p.getUsername())); p.setProfile('league');
+  p.setAttribute('bot-skip-persistence', true); p.setAttribute('league:relics', { 7: 3 });
+  p.setAttribute(Lobby.ATTR_SPOKEN_TO_BRYN, true); songQuest.setStage(p, songQuest.completionValue);
+  p.setLocation(new Location(3032, 6127, 1));
+  Shared.bind(nativeApi);
+  nativeApi.onCustomEvent('league:profile', request => { if (request.player === p) request.league = 6; });
+  require('../plugins/modes/leaguerelics/Common.LeagueRelics').init(nativeApi);
+  require('../plugins/modes/leaguerelics/FlaskOfFervour.LeagueRelics')(nativeApi);
+  const key = require('../plugins/modes/leaguerelics/FlaskOfFervour.LeagueRelics').READY_AT_ATTRIBUTE;
+  p.setAttribute(key, Date.now() + 180000);
+  const flask = I.FLASK_OF_FERVOUR;
+  p.getInventory().setItem(20, new core.Item(flask, 1, { original: { tag: ['carried'] } }));
+  p.getInventory().setItem(25, new core.Item(995, 314)); const before = originals(p);
+  assert.equal(core.World.getPlayers().add(p), true);
+  t.after(() => { Run.runOf(p)?.end('logout', { fade: false }); core.World.getPlayers().remove(p); TaskManager.cancelTasks(p); });
+  for (let i = 0; i < 4 && p.isNeedsPlacement(); i++) core.World.process();
+  assert.equal(p.isNeedsPlacement(), false);
+  await connection.dispatch([{ type: 'object_option', id: 36083, x: 3032, y: 6128, clickType: 1 }]); connection.processTurnPackets();
+  for (let i = 0; i < 12 && !Run.runInside(p); i++) core.World.process();
+  const run = Run.runInside(p); assert.ok(run, 'ordinary routed entrance reached the real instance');
+  assert.equal(p.getInventory().getAmount(flask), 1);
+  assert.equal(p.getInventory().contains(995), false);
+  assert.equal(p.getAttribute(key), 0, 'entry resets the carried selected flask cooldown');
+  const slot = p.getInventory().getItems().findIndex(item => item?.getId() === flask);
+  await connection.dispatch([{ type: 'inventory_action', widgetId: 149 << 16, slot, itemId: flask, option: 'Activate', optionIndex: 1 }]); connection.processTurnPackets();
+  assert.ok(p.getAttribute(key) > Date.now(), 'the production item action activated the flask');
+  assert.equal(p.getInventory().getAmount(flask), 1, 'activation never changes to the unobtainable empty variant');
+  run.end('exit', { fade: false });
+  assert.deepEqual(originals(p), before);
+  assert.equal(p.getInventory().getAmount(flask), 1);
+});
+
+test('Gauntlet gear command cannot replace original items during entry or recovery waits', async t => {
+  const commands = {}, api = bindHooks();
+  require('../plugins/minigames/gauntlet/Commands.Gauntlet')({ ...api, registerCommand: (name, fn) => { commands[name] = fn; } });
+  const p = fakePlayer('PendingGearCommand'); p.inventory.slots[1] = { id: 995, amount: 45 };
+  const before = originals(p), io = pendingPersistence(t);
+  const run = Run.startRun(p, { random: seeded(6) });
+  commands.gauntletgear({ player: p, parts: ['gauntletgear'] });
+  commands.gauntletboss({ player: p });
+  commands.gauntlettime({ player: p, parts: ['gauntlettime', '1'] });
+  assert.equal(run.stage, 'entering');
+  assert.equal(p.storageLocked, true);
+  assert.deepEqual(originals(p), before);
+  io.barriers.shift().resolve(); await drainWrites(); ticks(3);
+  run.end('exit', { fade: false });
+  commands.gauntletgear({ player: p, parts: ['gauntletgear'] });
+  assert.deepEqual(originals(p), before);
+  io.barriers.shift().resolve(); await drainWrites();
 });

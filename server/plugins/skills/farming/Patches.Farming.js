@@ -22,8 +22,6 @@ const SCARECROW_LEVEL = 23;
 const PICKUP_TABLE_ANIMATION = 832; // human_pickuptable
 const SCARECROW_SOUND = 2584; // hay sack fill and spear step (rsprox captures)
 const HAY_SACK_SOUND_DELAY = 10;
-/** A grown willow tree regrows one of its six branches this often (Wiki: Willow branch). */
-const WILLOW_BRANCH_MINUTES = 5;
 const TROLL_HERB_PATCH = Data.CACHE.patches.find(p => p.type === "HERB" && p.x === 2826 && p.y === 3694 && p.z === 0);
 const FALADOR_FARM_PATCHES = new Set(Data.CACHE.patches.filter(p => p.z === 0
     && ["ALLOTMENT", "FLOWER", "HERB"].includes(p.type)
@@ -34,8 +32,8 @@ const FALADOR_FARM_PATCHES = new Set(Data.CACHE.patches.filter(p => p.z === 0
 /** Gricoller's can's doses of water (item meta, as Rewards.Farming saves it). */
 const GRICOLLER_WATER_META = "farming:water";
 const ANIM = { RAKE: 2273, PLANT: 2291, PLANT_BARE_HANDED: 10721, SAPLING: 830, FILL_POT: 11121, WATER: 2293, DIG: 830,
-    PICK_LOW: 2282, PICK_HIGH: 2280, PICK_MUSHROOM: 2292, COMPOST: 2283, CURE: 2288, PRUNE: 2275 };
-const SOUND = { RAKE: 2442, PLANT: 2432, DIG: 1470, PICK: 2437, COMPOST: 2427, CRYSTAL_SHATTER: 2541 };
+    PICK_LOW: 2282, PICK_HIGH: 2280, PICK_MUSHROOM: 2292, COMPOST: 2283, CURE: 2288, PRUNE: 2275, PRUNE_BRANCH: 2277 };
+const SOUND = { PRUNE_BRANCH: 2440, RAKE: 2442, PLANT: 2432, DIG: 1470, PICK: 2437, COMPOST: 2427, CRYSTAL_SHATTER: 2541 };
 // Rev 241 gameval human_pickuptable; rsprox recording 1858 pairs it with sound 2441.
 const FILL_BIN_ANIMATION = 832;
 const FILL_BIN_SOUND = 2441;
@@ -318,8 +316,9 @@ function noteBinClick({ player, objectId }) {
  * starts at once: an ingredient goes in with the animation on the click's tick and lands a tick
  * later (weeds two), compost is scooped a tick after the click. Every click cancels the loop
  * running before it; one on that same loop (same bin, action and item) whose next step is still
- * to come picks it back up where it was, and one with another item starts at that step
- * (Ours: no capture clicks a bin mid-loop).
+ * to come picks it back up where it was (a take's next scoop moved up to a tick after the click,
+ * per the video on issue 6815), and one with another item starts at that step (Ours: no capture
+ * clicks a bin mid-loop).
  */
 function startBinWork(player, patch, input, action = "fill-bin") {
     const position = player.getLocation().clone();
@@ -327,12 +326,17 @@ function startBinWork(player, patch, input, action = "fill-bin") {
     // A loop paused by a level-up pop-up is never picked up: its pause would never clear.
     const running = last && last.patch === patch && last.input.bin === input.bin && last.nextTick > workTick
         && last.position.equals(position) && !last.levelUpPaused;
+    const stood = BIN_CLICK_CYCLE.get(player) === core.World.getProcessCycle();
+    BIN_CLICK_CYCLE.delete(player);
     if (running && last.action === action && last.input.id === input.id) {
+        // Live (the reporter's video on issue 6815): a bucket used again while standing at the
+        // bin scoops a tick later, as a first click does, so re-clicking every two ticks fills a
+        // bucket every two ticks. A scoop already made still lands on its own tick (Ours: a click
+        // between the scoop and its bucket keeps that bucket).
+        if (stood && action === "take-bin" && !last.depositing) last.nextTick = Math.min(last.nextTick, workTick + 1);
         WORK.set(player, last);
         return;
     }
-    const stood = BIN_CLICK_CYCLE.get(player) === core.World.getProcessCycle();
-    BIN_CLICK_CYCLE.delete(player);
     const work = { patch, action, input, nextTick: workTick + 2, position, depositing: false };
     LAST_BIN_WORK.set(player, work);
     WORK.set(player, work);
@@ -378,6 +382,10 @@ function workStep(player, work) {
         return;
     }
     if (work.levelUpPaused || workTick < work.nextTick) return;
+    if (work.action === "fill-cans") {
+        if (!fillNextCan(player, work)) WORK.delete(player);
+        return;
+    }
     let again;
     if (work.action === "fill-bin") again = fillBinStep(player, work);
     else if (work.action === "take-bin") {
@@ -495,10 +503,12 @@ function plant(player, patch, id, seeds = inventorySeeds(player, id)) {
         player.sendMessage("You crush the seeds while trying to plant them bare-handed."); return;
     }
     // Content may keep the seed, grow the crop at once or keep it from disease and death ("farming:plant-rules", a league relic);
-    // `message` is said after the planting's own.
-    const rules = { player, crop: crop.key, seedId: id, patch, keepSeed: false, grown: false, diseaseFree: false, undying: false, message: null };
+    // `line` (a string; empty for none) words the planting's own spam line in place of plantLine's, `message` is said
+    // after it.
+    const rules = { player, crop: crop.key, seedId: id, patch, keepSeed: false, grown: false, diseaseFree: false, undying: false, line: null, message: null };
     core.PluginManager.emitCustomEvent("farming:plant-rules", rules);
-    const keepSeed = rules.keepSeed === true;
+    // A quest's one-off sapling (Data.ONE_OFF_SAPLINGS) is always used up, whatever a relic says.
+    const keepSeed = rules.keepSeed === true && !Data.ONE_OFF_SAPLINGS.has(id);
     let seedCount = crop.seedCount;
     if (!keepSeed && patch.type === "ALLOTMENT" && player.getEquipment().contains(Data.itemId("Amulet of bounty")) && Math.random() < Data.FORMULAS.amuletOfBountySaveChance) {
         seedCount = 1;
@@ -539,7 +549,8 @@ function plant(player, patch, id, seeds = inventorySeeds(player, id)) {
             Object.assign(state, { stage: crop.stages, status: "grown", lives: Model.startingLives(crop, state.compost) });
             if (crop.regrow) state.nextAt = Model.nextGrowth(Date.now(), crop.regrow, farmFor(player).offset);
         }
-        spam(player, plantLine(crop, patch, crop.seedCount));
+        const line = typeof rules.line === "string" ? rules.line : plantLine(crop, patch, crop.seedCount);
+        if (line) spam(player, line);
         if (typeof rules.message === "string") player.sendMessage(rules.message);
         syncPatch(player, patch);
         core.PluginManager.emitCustomEvent("farming:planted", { player, crop: crop.key, seedId: id, patch });
@@ -713,15 +724,23 @@ function cure(player, patch, useItem = true, usedId) {
     const state = stateFor(player, patch);
     if (useItem && usedId !== Data.itemId("Plant cure") && state.crop === "WILLOW" && state.status === "grown" && state.checked && !state.stump) {
         if (!hasTool(player, "Secateurs") && !requireTool(player, "Magic secateurs")) return false;
-        const now = Date.now();
-        // One branch grows back every 5 minutes, at the world's growth rate as the crops are.
-        const regrow = Model.growthDuration(WILLOW_BRANCH_MINUTES);
-        const elapsed = Math.floor((now - (state.branchAt ?? now)) / regrow);
-        state.branches = Math.min(6, (state.branches ?? 6) + elapsed);
-        state.branchAt = (state.branchAt ?? now) + elapsed * regrow;
-        if (!state.branches) { player.sendMessage("There are no branches ready to cut yet."); return false; }
-        if (!give(player, Data.itemId("Willow branch"))) return false;
-        state.branches--; animate(player, ANIM.PRUNE); return true;
+        // Ours: no recording uses secateurs on a willow with none grown.
+        if (!Model.willowBranches(state, Date.now())) { player.sendMessage("There are no branches ready to cut yet."); return false; }
+        // A full inventory refuses before the secateurs move (ours: no recording cuts with one).
+        if (player.getInventory().getFreeSlots() < 1) { player.getInventory().full(); return false; }
+        // rsprox local 1000402 ticks 31153 and 31162: pruning_high and sound 2440 as the secateurs are used; three
+        // ticks later the branch, the spam line, the patch value and the sequence reset (-1).
+        animate(player, ANIM.PRUNE_BRANCH);
+        sound(player, SOUND.PRUNE_BRANCH);
+        after(player, 3, () => {
+            if (!Model.willowBranches(state, Date.now()) || !give(player, Data.itemId("Willow branch"))) return;
+            animate(player, -1);
+            state.branches--;
+            spam(player, "You cut a branch from the willow tree.");
+            syncPatch(player, patch);
+            schedule(player);
+        });
+        return true;
     }
     if (state.status !== "diseased") {
         // rsprox.net local 1000104 ticks 3456/3468: plant cure on a weeded empty allotment, then
@@ -758,6 +777,7 @@ function healthCheck(player, patch) {
     const crop = Data.CROPS.get(state.crop);
     if (!crop || state.status !== "grown" || state.checked) return;
     state.checked = true;
+    if (crop.key === "WILLOW") Model.resetWillowBranches(state, Date.now());
     award(player, crop.check, patch);
     awardPendingPlantExperience(player, patch, state);
     // Captured nouns: "the tree" (tree, fruit, hardwood and crystal patches), "the Spirit Tree",
@@ -799,6 +819,13 @@ function canPick(player, patch) {
     }
     return PICKS[crop.type] ?? { anim: ANIM.PICK_LOW, delay: 1 };
 }
+/** What one pick of a flower gives: woad 3, limpwurt roots by level and tools, any other flower 1. */
+function flowerYield(player, crop, level, attas) {
+    if (crop.key === "WOAD") return 3;
+    if (crop.key !== "LIMPWURT") return 1;
+    return 3 + Math.floor(Math.floor(Math.random() * level) * (hasTool(player, "Magic secateurs") ? 1.1 : 1) * (attas ? 1.05 : 1) / 10);
+}
+
 function harvest(player, patch) {
     const state = stateFor(player, patch);
     const crop = Data.CROPS.get(state.crop);
@@ -807,7 +834,7 @@ function harvest(player, patch) {
     const level = player.getSkillManager().getCurrentLevel(core.Skill.FARMING);
     const attas = Model.activeAnima(farmFor(player), Date.now()) === "ATTAS";
     const belladonna = Data.FORMULAS.belladonna;
-    let amount = crop.key === "WOAD" ? 3 : crop.key === "LIMPWURT" ? 3 + Math.floor(Math.floor(Math.random() * level) * (hasTool(player, "Magic secateurs") ? 1.1 : 1) * (attas ? 1.05 : 1) / 10)
+    let amount = crop.type === "FLOWER" ? flowerYield(player, crop, level, attas)
         : crop.type === "BELLADONNA" ? belladonna.base + Math.floor(Math.random() * (Math.floor(level / belladonna.levelStep) + 1))
         : crop.type === "CRYSTAL_TREE" ? 16 + state.compost * 4 + Math.floor(Math.random() * 5) : 1;
     let produce = crop.produce;
@@ -823,7 +850,8 @@ function harvest(player, patch) {
     const left = pickedAmount - (Number.isSafeInteger(pick.stored) ? Math.min(pickedAmount, Math.max(0, pick.stored)) : 0);
     const sack = crop.type === "HERB" && picked === produce && Guild.openHerbSack(player);
     if (left > 0 && !(sack && Guild.storeCrop(player, sack, produce, left)) && !give(player, picked, left)) return false;
-    core.PluginManager.emitCustomEvent("farming:harvested", { player, crop: crop.key, patch, itemId: picked, amount: pickedAmount });
+    // `region`: the patch's map square id (a league's "Harvest a Snapdragon in Weiss").
+    core.PluginManager.emitCustomEvent("farming:harvested", { player, crop: crop.key, patch, itemId: picked, amount: pickedAmount, region: ((patch.x >> 6) << 8) | (patch.y >> 6) });
     if (blessing) player.getInventory().deleteNumber(Data.itemId("Bologa's blessing"), 1);
     if (pickLine) spam(player, pickLine === true ? `You pick ${article(core.CacheDefinitions.getItem(picked).name.toLowerCase())}.`
         : pickLine.startsWith("You ") ? pickLine : `You pick ${pickLine}.`);
@@ -1018,6 +1046,62 @@ function fillHaySack(player, slot) {
     player.getPacketSender().sendSound(SCARECROW_SOUND, 1, HAY_SACK_SOUND_DELAY);
     spam(player, "You fill the sack with straw.");
 }
+const WATER_SOURCES = new Set(["fountain", "sink", "gold sink", "waterpump", "water pump", "pump and drain", "pump and tub", "water barrel", "well"]);
+const WATERING_CAN_NAME = /^(?:Watering can(?:\([1-8]\))?|Gricoller's can)$/;
+/** human_pickuptable and its sound (rsprox 1108, 1855, 3267, 3275: the same on the click's tick at every source). */
+const FILL_CAN_SOUND = 2609;
+/** Sources whose line names them: "You fill the watering can from the fountain." (127, 1855) and "... from the water barrel." (3267); the Water pump's is plain (1108, 3275). */
+const FILL_CAN_FROM = new Set(["fountain", "water barrel"]);
+/** A watering can on a well (3275 types it as a message box). */
+const WELL_REFUSES_CAN = "If I drop my watering can down there I don't think I'm likely to get it back.";
+/** Ticks between one can filling and the next (rsprox 3267 ticks 1076 and 1080; 3275 ticks 28252 to 28288). */
+const FILL_CAN_PERIOD = 4;
+/**
+ * A can used on a source fills on the click's own tick (after the walk), then every empty can in the
+ * inventory follows, lowest slot first, one per FILL_CAN_PERIOD ticks with the same swing, sound and line:
+ * one click filled slots 9 to 18 in 3275 (28243 click, fills 28252 to 28288) and slots 7 and 8 in 3267. Only
+ * plain empty cans are taken: the 10-stack in 3275 is never filled. Any other input clears WORK and ends it.
+ */
+function fillWateringCan(player, event, object, source) {
+    if (source === "well") {
+        player.getDialogueManager().startDialogues(new core.DialogueChainBuilder().add(new core.StatementDialogue(0, WELL_REFUSES_CAN)));
+        return;
+    }
+    if ([core.ObjectIdentifiers.WATER_PUMP_2, core.ObjectIdentifiers.WATER_PUMP_3].includes(object.getId())) {
+        player.sendMessage("This water pump is damaged."); return;
+    }
+    const can = player.getInventory().forSlot(event.itemSlot);
+    if (can?.getId() !== event.itemId) return;
+    if (!fillCan(player, can, source)) return;
+    if (nextEmptyCan(player)) {
+        WORK.set(player, { action: "fill-cans", source, position: player.getLocation().clone(), nextTick: workTick + FILL_CAN_PERIOD });
+    }
+}
+/** The lowest-slot empty "Watering can" (not Gricoller's, not a part-filled one). */
+function nextEmptyCan(player) {
+    const emptyCan = Data.itemId("Watering can");
+    const slot = player.getInventory().getSlotForItemId(emptyCan);
+    return slot >= 0 ? player.getInventory().forSlot(slot) : null;
+}
+/** Fills one can with the swing, sound and line; false for a can that is already full. */
+function fillCan(player, can, source) {
+    if (core.CacheDefinitions.getItem(can.getId()).name === "Gricoller's can") can.setMetaValue(GRICOLLER_WATER_META, 1000);
+    else if (can.getId() === Data.itemId("Watering can(8)")) return false;
+    else can.setId(Data.itemId("Watering can(8)"));
+    player.getInventory().refreshItems();
+    animate(player, PICKUP_TABLE_ANIMATION);
+    sound(player, FILL_CAN_SOUND);
+    spam(player, `You fill the watering can${FILL_CAN_FROM.has(source) ? ` from the ${source}` : ""}.`);
+    return true;
+}
+/** One chained fill; true while more empty cans remain. */
+function fillNextCan(player, work) {
+    const can = nextEmptyCan(player);
+    if (!can) return false;
+    fillCan(player, can, work.source);
+    work.nextTick = workTick + FILL_CAN_PERIOD;
+    return nextEmptyCan(player) !== null;
+}
 function itemOnObject(event) {
     const { player, itemId: id, object, location } = event;
     WORK.delete(player);
@@ -1030,17 +1114,9 @@ function itemOnObject(event) {
             event.handled = true;
             fillHaySack(player, event.itemSlot); return;
         }
-        if (["fountain", "sink", "gold sink", "waterpump", "water pump", "pump and drain", "pump and tub", "water barrel", "well"].includes(name) && /^(?:Watering can(?:\([1-8]\))?|Gricoller's can)$/.test(core.CacheDefinitions.getItem(id).name)) {
+        if (WATER_SOURCES.has(name) && WATERING_CAN_NAME.test(core.CacheDefinitions.getItem(id).name)) {
             event.handled = true;
-            if ([core.ObjectIdentifiers.WATER_PUMP_2, core.ObjectIdentifiers.WATER_PUMP_3].includes(object.getId())) {
-                player.sendMessage("This water pump is damaged."); return;
-            }
-            if (player.getInventory().forSlot(event.itemSlot)?.getId() === id) {
-                const can = player.getInventory().forSlot(event.itemSlot);
-                if (core.CacheDefinitions.getItem(id).name === "Gricoller's can") can.setMetaValue(GRICOLLER_WATER_META, 1000);
-                else can.setId(Data.itemId("Watering can(8)"));
-                player.getInventory().refreshItems();
-            }
+            fillWateringCan(player, event, object, name); return;
         }
         return;
     }
@@ -1153,6 +1229,8 @@ function depleteTree(event) {
         return;
     }
     state.stump = true;
+    // Wiki (Willow tree (Farming)): chopped to a stump, a willow loses its branches.
+    if (state.crop === "WILLOW") state.branches = 0;
     state.nextAt = Date.now() + event.respawnTicks * 600;
     syncPatch(event.player, patch);
 }
@@ -1165,7 +1243,9 @@ const dueMinuteOf = new WeakMap();
 const immediate = new Set();
 const dirty = new Set(); // players whose patches changed; rescheduled on the next tick
 const tracked = new WeakSet();
-// Partially banked automatic herb harvests belong to this online session only.
+// The crops harvested and replanted automatically: those picked from the patch with no health check.
+const AUTO_TYPES = new Set(["HERB", "ALLOTMENT", "HOPS", "FLOWER"]);
+// Partially banked automatic harvests belong to this online session only.
 const AUTO_PENDING = new WeakMap();
 const AUTO_RUNNING = new WeakSet();
 const AUTO_DISCONNECTED = new WeakSet();
@@ -1197,13 +1277,13 @@ function syncAutomaticPatch(player, patch) {
     if (nearPatch(player, patch)) syncPatch(player, patch);
 }
 
-function automaticHerb(player, patch, state, expectedLives = state.lives) {
+function automaticHarvest(player, patch, state, expectedLives = state.lives) {
     const farm = farmFor(player), key = Data.patchKey(patch), crop = Data.CROPS.get(state.crop);
-    if (crop?.type !== "HERB" || WORK.get(player)?.patch === patch
+    if (!AUTO_TYPES.has(crop?.type) || WORK.get(player)?.patch === patch
         || !tracked.has(player) || AUTO_DISCONNECTED.has(player) || !autoEnabled(player)
         || farmFor(player) !== farm || farm.patches[key] !== state || state.status !== "grown" || state.lives !== expectedLives
         || state.compost !== 3 || crop.produce <= 0
-        || !Vault.eligible(crop.seed) || Vault.held(farm, crop.seed) < 1) {
+        || !Vault.eligible(crop.seed) || Vault.held(farm, crop.seed) < crop.seedCount) {
         cancelAuto(player, patch);
         return;
     }
@@ -1212,15 +1292,17 @@ function automaticHerb(player, patch, state, expectedLives = state.lives) {
         if (!tracked.has(player) || AUTO_DISCONNECTED.has(player) || !autoEnabled(player)
             || farmFor(player) !== farm || farm.patches[key] !== state || state.status !== "grown"
             || state.crop !== crop.key || state.compost !== 3 || !Vault.eligible(crop.seed)
-            || Vault.held(farm, crop.seed) < 1) {
+            || Vault.held(farm, crop.seed) < crop.seedCount) {
             cancelAuto(player, patch);
             return;
         }
         const level = player.getSkillManager().getCurrentLevel(core.Skill.FARMING);
         const attas = Model.activeAnima(farm, Date.now()) === "ATTAS";
         const tab = player.getBank(core.Bank.getTabForItem(player, crop.produce));
-        const item = new core.Item(crop.produce, 1);
-        if (tab.getAddableAmount(item) < 1) {
+        // A flower is one pick of several; the others come one at a time until the patch's lives run out.
+        const amount = crop.type === "FLOWER" ? flowerYield(player, crop, level, attas) : 1;
+        const item = new core.Item(crop.produce, amount);
+        if (tab.getAddableAmount(item) < amount) {
             if (credited) {
                 const pending = AUTO_PENDING.get(player) ?? new Map();
                 pending.set(key, { patch, state, lives: state.lives });
@@ -1231,24 +1313,24 @@ function automaticHerb(player, patch, state, expectedLives = state.lives) {
         }
         const before = tab.getAmount(crop.produce);
         tab.add(item, true);
-        if (tab.getAmount(crop.produce) !== before + 1) {
+        if (tab.getAmount(crop.produce) !== before + amount) {
             cancelAuto(player, patch);
             return;
         }
         credited = true;
         award(player, crop.harvest, patch);
-        const chance = saveLifeChance(player, patch, crop, level, attas);
-        if (Math.random() >= chance) state.lives--;
+        if (crop.type === "FLOWER") state.lives = 0;
+        else if (Math.random() >= saveLifeChance(player, patch, crop, level, attas)) state.lives--;
     }
     cancelAuto(player, patch);
     const exhausted = () => farmFor(player) === farm && farm.patches[key] === state && state.crop === crop.key
         && state.status === "grown" && state.lives === 0 && state.compost === 3;
     const readyToReplant = () => {
         if (!exhausted() || !tracked.has(player) || AUTO_DISCONNECTED.has(player)
-            || !Vault.eligible(crop.seed) || Vault.held(farm, crop.seed) < 1) return false;
+            || !Vault.eligible(crop.seed) || Vault.held(farm, crop.seed) < crop.seedCount) return false;
         const enabled = autoEnabled(player);
         return enabled && exhausted() && tracked.has(player) && !AUTO_DISCONNECTED.has(player)
-            && Vault.eligible(crop.seed) && Vault.held(farm, crop.seed) >= 1;
+            && Vault.eligible(crop.seed) && Vault.held(farm, crop.seed) >= crop.seedCount;
     };
     const discardExhausted = () => {
         if (!exhausted()) return;
@@ -1264,7 +1346,7 @@ function automaticHerb(player, patch, state, expectedLives = state.lives) {
     core.PluginManager.emitCustomEvent("farming:plant-rules", rules);
     if (!readyToReplant()) { discardExhausted(); return; }
     const usedSeed = rules.keepSeed !== true;
-    if (usedSeed) farm.vault[crop.seed]--;
+    if (usedSeed) farm.vault[crop.seed] -= crop.seedCount;
     const plantedAt = Date.now();
     farm.patches[key] = { ...Model.emptyPatch(plantedAt, farm), crop: crop.key, compost: 3,
         plantedAt, plantedTick: Model.tickIndex(plantedAt, farm.offset),
@@ -1284,8 +1366,8 @@ function advanceFarm(player, now = Date.now()) {
     AUTO_RUNNING.add(player);
     try {
         for (const entry of [...(AUTO_PENDING.get(player)?.values() ?? [])])
-            automaticHerb(player, entry.patch, entry.state, entry.lives);
-        for (const { patch, state } of matured) automaticHerb(player, patch, state);
+            automaticHarvest(player, entry.patch, entry.state, entry.lives);
+        for (const { patch, state } of matured) automaticHarvest(player, patch, state);
     } finally {
         AUTO_RUNNING.delete(player);
     }
@@ -1390,6 +1472,7 @@ function advanceTime(event) {
     for (const state of Object.values(farmFor(player).patches)) {
         if (Number.isFinite(state.nextAt)) state.nextAt -= ms;
         if (Number.isFinite(state.plantedAt)) state.plantedAt -= ms;
+        if (Number.isFinite(state.branchAt)) state.branchAt -= ms;
         if (state.redwoodBranches) state.redwoodBranches = state.redwoodBranches.map(at => at > 0 ? at - ms : 0);
     }
     for (const container of [player.getInventory(), ...player.getBanks()]) {
@@ -1519,6 +1602,7 @@ function attach(api) {
     api.onCustomEvent("npc-drops:generated", Hespori.hesporiLoot);
     Hespori.attachEcho(api);
     Gardeners.attach(api);
+    api.onCustomEvent("bestiary:encounters", Hespori.describeEncounters);
     api.onCustomEvent("hespori:quest-challenge", Hespori.challengeHespori);
     api.onCustomEvent("item-retrieval:items", retrievalItems);
     api.onCustomEvent("group-ironman:wipe-tradeables", Hespori.wipeForGroupIronman);
@@ -1527,6 +1611,7 @@ function attach(api) {
     api.onCustomEvent("hespori:quest-leave", Hespori.hesporiLogout);
     api.onNpcDeath(Hespori.questHesporiDeath);
     api.onCombatHitRoll(Hespori.hesporiHitRoll);
+    api.onCustomEvent("combat:npc-poison", Hespori.hesporiNpcPoison);
     api.onCombatHitResolved(Hespori.hesporiHit);
     api.onPlayerDealtDamage(Hespori.hesporiDamage);
     api.onPlayerDeathItemDrop(Hespori.hesporiDeathDrop);

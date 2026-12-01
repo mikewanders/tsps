@@ -531,13 +531,14 @@ function mayCastApeAtoll(player, name) {
 }
 
 /**
- * Teleport to House's "Outside" lands at the house portal in the house's town (Construction says where), and tells
- * Construction on arrival not to take the player in. Cast is left to the usual cast: it follows the house's setting.
+ * Teleport to House goes to the house portal in the house's town (Construction says where), as the tablet does, so
+ * the teleport's rules (a league area still locked) are asked of that town, not of the spell's fixed Rimmington.
+ * Cast follows the house's setting on arrival; "Outside" tells Construction on arrival not to take the player in.
  */
-function castHouseOutside(event, name) {
-  const request = { player: event.player, option: "outside", destination: null, onArrival: null };
+function castHouse(event, name, option) {
+  const request = { player: event.player, option: option ?? "break", destination: null, onArrival: null };
   pluginApi.emitCustomEvent("construction:house-tablet", request);
-  if (!request.destination || core.SpellTeleports.handleSelf(event.player, name, request.destination, "outside")) {
+  if (!request.destination || core.SpellTeleports.handleSelf(event.player, name, request.destination, option)) {
     event.handled = true;
   }
 }
@@ -546,12 +547,16 @@ function castHouseOutside(event, name) {
 function castStandard(event, name) {
   if (!mayCastApeAtoll(event.player, name)) { event.handled = true; return; }
   if (name === HOUSE_TABLET && event.opId === HOUSE_OUTSIDE_OP && event.player.getSpellbook() === core.MagicSpellbook.NORMAL) {
-    castHouseOutside(event, name);
+    castHouse(event, name, "outside");
     return;
   }
   if (name === HOUSE_TABLET && [HOUSE_GROUP_CHOOSE_OP, HOUSE_GROUP_PREVIOUS_OP].includes(event.opId)
     && event.player.getSpellbook() === core.MagicSpellbook.NORMAL) {
     castHouseGroup(event, name);
+    return;
+  }
+  if (name === HOUSE_TABLET && event.player.getSpellbook() === core.MagicSpellbook.NORMAL) {
+    castHouse(event, name);
     return;
   }
   const centre = standardCentre(name);
@@ -561,6 +566,10 @@ function castStandard(event, name) {
 function castSpell(event) {
   const name = spellName(event)?.trim().toLowerCase();
   if (!mayCastApeAtoll(event.player, name)) { event.handled = true; return; }
+  if (name === HOUSE_TABLET && event.player.getSpellbook() === core.MagicSpellbook.NORMAL) {
+    castHouse(event, name);
+    return;
+  }
   const destination = landing(standardCentre(name));
   if (core.SpellTeleports.handleSelf(event.player, name, destination)) {
     event.handled = true;
@@ -578,12 +587,40 @@ function landingTile(request) {
   if (centre) request.tile = landing(centre);
 }
 
+let catalogueTablets;
+function describeTeleports({ list }) {
+  if (!catalogueTablets) {
+    const spells = new Map([...core.SpellTeleports.getTeleportDestinations(), ...core.LunarSpells.getTeleportDestinations(),
+      ...core.ArceuusSpells.getTeleportDestinations()].filter(spell => spell.name !== HOUSE_TABLET).map(spell => [spell.name, spell.destination]));
+    const tablets = new Map();
+    for (const id of core.CacheDefinitions.getObjNames().keys()) {
+      const item = core.CacheDefinitions.getItem(id);
+      const name = item?.name?.toLowerCase();
+      if (spells.has(name) && item.inventoryActions?.some(action => action?.toLowerCase() === "break")) tablets.set(name, { name: item.name, location: spells.get(name) });
+    }
+    catalogueTablets = [...tablets.values()];
+  }
+  for (const tablet of catalogueTablets) {
+    list.push({ path: ["Items", "Teleport tablets"], key: tablet.name, name: tablet.name, location: tablet.location.clone() });
+    const alternate = TABLETS.alternates[tablet.name.toLowerCase()];
+    if (alternate) list.push({ path: ["Items", "Teleport tablets"], key: `${tablet.name}:${alternate.alternate}`,
+      name: `${tablet.name}: ${alternate.alternate}`, tile: [...alternate.tile] });
+  }
+}
+
+/** All stored-scroll consumers share these read-only descriptors with the scroll book. */
+function describeScrolls({ list }) {
+  for (const [name, tile] of Object.entries(TABLETS.scrolls)) list.push({ scroll: name, key: name, name, tile: [...tile] });
+}
+
 module.exports = {
   name: "SpellTeleports",
   description: "Teleport tablets and spell teleports, including house tablets and redirected scrolls, from the teleport-tablets data file.",
   register(api) {
     core = api.core;
     pluginApi = api;
+    api.onCustomEvent("adminpanel:teleport-destinations", describeTeleports);
+    api.onCustomEvent("teleport-scroll:destinations", describeScrolls);
     api.persistAttribute(ALTERNATES_ATTRIBUTE, 0);
     api.persistAttribute(LEGACY_WARNINGS_ATTRIBUTE, 0);
     api.onItemAction(useTablet);

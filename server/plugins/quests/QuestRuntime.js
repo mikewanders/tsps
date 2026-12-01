@@ -288,8 +288,12 @@ function questListAction({ player, slot, opId, action }) {
  * a line already opening on navy gets no second one: live never doubles it ("<col=000080><col=000080>"
  * is in no RSProx journal; 235/3344's Mage Arena charge lines open on one navy tag).
  */
-function journalText(line) {
+function journalText(line, quest = null) {
   const text = String(line ?? "");
+  // A quest whose lines were copied from a capture sends them as live wrote each one: a wrapped
+  // line that opens on a highlight sometimes carries the navy tag first and sometimes doesn't
+  // (local 1001343's Below Ice Mountain journal has both).
+  if (quest?.journalAsSent) return text;
   if (!text || text.startsWith("<str>") || text.includes("<col=ff0000>")) return text;
   const opening = text.startsWith(JOURNAL_TEXT_COLOUR) ? "" : JOURNAL_TEXT_COLOUR;
   return opening + text.replace(/<\/col>/g, JOURNAL_TEXT_COLOUR);
@@ -313,7 +317,7 @@ function journalWidgets(quest, player) {
       id: (JOURNAL_GROUP << 16) | JOURNAL_TEXTLAYER_CHILD,
       staticChildren: journalLines(quest, player).map((line, index) => ({
         id: (JOURNAL_GROUP << 16) | (JOURNAL_FIRST_LINE_CHILD + index),
-        text: journalText(line),
+        text: journalText(line, quest),
       })),
     },
   ];
@@ -380,6 +384,9 @@ function openJournal(player, quest, row = questMetadata(quest, coreApi?.CacheDef
       openOverview(player, { name: row.displayname?.[0] ?? quest.name }, row, start);
       return;
     }
+    // A quest that asks for it (`hideEmptyJournal`: The Enchanted Key before Making History) opens
+    // nothing while it has no start text and no journal lines, rather than an empty journal.
+    if (quest.hideEmptyJournal && lines.length === 0) return;
   }
   const packet = player.getPacketSender();
   const updater = player.getFrameUpdater?.();
@@ -397,7 +404,7 @@ function openJournal(player, quest, row = questMetadata(quest, coreApi?.CacheDef
   packet.sendInterfaceScript(SCRIPT_QJ_RESET, []);
   setText((JOURNAL_GROUP << 16) | JOURNAL_TITLE_CHILD, `<col=7f0000>${row?.displayname?.[0] ?? quest.name}</col>`);
   lines.forEach((line, index) => {
-    setText((JOURNAL_GROUP << 16) | (JOURNAL_FIRST_LINE_CHILD + index), journalText(line));
+    setText((JOURNAL_GROUP << 16) | (JOURNAL_FIRST_LINE_CHILD + index), journalText(line, quest));
   });
   packet.sendInterfaceScript(SCRIPT_QJ_SCROLL, [0, lines.length]);
 }
@@ -554,6 +561,12 @@ function questShopVersionApplies(name, player) {
 function pickQuestShopVersion(request) {
   if (request.shop || !request.player) return;
   request.shop = request.shops.find((name) => questShopVersionApplies(name, request.player)) ?? null;
+}
+
+/** A quest declares only its actual combat opponents, never all its scene actors. */
+function describeEncounters(quest, { npcIds }) {
+  const ids = typeof quest.combatNpcIds === "function" ? quest.combatNpcIds() : quest.combatNpcIds ?? [];
+  for (const id of ids) npcIds.add(id);
 }
 
 function registerQuestWidgets(api) {
@@ -720,9 +733,13 @@ function showIndexedBookPage(player) {
     for (let line = 0; line < INDEXED_BOOK_LINES; line++) {
       const entry = lines[line];
       const index = typeof entry === "object" && entry ? entry.index : null;
-      packet.sendInterfaceDisplayState(indexedUid(side.model + line), true);
+      // `{ model: objId, zoom? }`: the line's slot shows that item's model, as live draws the bird book's birds
+      // (Eagles' Peak capture t247: if_setobject on page_*_model_4, zoom 200).
+      const model = typeof entry === "object" && entry && Number.isInteger(entry.model) ? entry.model : null;
+      packet.sendInterfaceDisplayState(indexedUid(side.model + line), model === null);
+      if (model !== null) packet.sendItemOnInterfaces(indexedUid(side.model + line), model, entry.zoom ?? 200);
       packet.sendInterfaceDisplayState(indexedUid(side.index + line), !index);
-      packet.sendString(index ? "" : (entry ?? ""), indexedUid(side.text + line));
+      packet.sendString(index || model !== null ? "" : (entry ?? ""), indexedUid(side.text + line));
       if (index) packet.sendString(index, indexedUid(side.index + line));
     }
   }
@@ -824,11 +841,13 @@ function sendQuestVarps({ player }) {
  *               rewardOrder? (the scroll's groups after the points: "xp", "item", "other"),
  *               scrollItemId? (item id or function of player),
  *               buildJournal?(player, quest, { row }?), onReward?(player, quest),
+ *               hideEmptyJournal? (open nothing while not started with no start text or journal lines),
  *               varpValue?(stage, player) }
  */
 function registerQuest(api, def) {
   if (!def || !def.key || !def.name) throw new Error("registerQuest requires a key and name");
   registerQuestWidgets(api);
+  if (def.combatNpcIds) api.onCustomEvent("bestiary:encounters", describeEncounters.bind(null, def));
   api.persistAttribute(stageAttribute(def.key), 0);
   api.persistAttribute(QUEST_POINTS_ATTRIBUTE, 0);
   api.persistAttribute(EXPERIENCE_WITHHELD_ATTRIBUTE, []);
@@ -922,18 +941,21 @@ function registerQuest(api, def) {
 // Steps are plain objects, played in order:
 //   { npc: ["line", ...] }        NPC chatbox lines
 //   { player: ["line", ...] }     player chatbox lines
-//   { options: [{ text, echo?, next: [...] }] }   option menu
+//   { options: [{ text, echo?, expression?, next: [...] }] }   option menu
 //   { exec: (player, ctx) => {} } side effect
+// A line step or an option's echo can name its chathead animation (`expression`).
 // Option branches splice their own steps in front of whatever follows, so every
 // branch converges on the remaining sequence.
 // ============================================================================
 
-function speak(api, player, npcId, speaker, lines, onDone) {
+function speak(api, player, npcId, speaker, lines, onDone, expression) {
   const { DialogueChainBuilder, NpcDialogue, PlayerDialogue, ActionDialogue } = api.core;
   const builder = new DialogueChainBuilder();
   lines.forEach((line, index) => {
     builder.add(
-      speaker === "npc" ? new NpcDialogue(index, npcId, line) : new PlayerDialogue(index, line)
+      speaker === "npc"
+        ? new NpcDialogue(index, npcId, line, undefined, expression)
+        : new PlayerDialogue(index, line, expression)
     );
   });
   builder.add(new ActionDialogue(lines.length, { execute: () => onDone() }));
@@ -962,7 +984,7 @@ function runSteps(api, player, context, steps) {
     const pairs = [];
     for (const option of step.options) {
       pairs.push(option.text, () => {
-        const echoed = option.echo === false ? [] : [{ player: [option.text] }];
+        const echoed = option.echo === false ? [] : [{ player: [option.text], expression: option.expression }];
         runSteps(api, player, context, [...echoed, ...(option.next || []), ...rest]);
       });
     }
@@ -974,7 +996,7 @@ function runSteps(api, player, context, steps) {
   }
   const speaker = step.npc ? "npc" : "player";
   const lines = step.npc || step.player || [];
-  speak(api, player, context.npcId, speaker, lines, () => runSteps(api, player, context, rest));
+  speak(api, player, context.npcId, speaker, lines, () => runSteps(api, player, context, rest), step.expression);
 }
 
 /** Starts a conversation. `context` needs `npcId`. */
