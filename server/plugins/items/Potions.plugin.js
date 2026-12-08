@@ -589,7 +589,7 @@ function boostClock() {
 function sendBoostDrainTimer({ player, remaining: restoreLeft }) {
   if (player?.isPlayerBot?.()) return;
   const { PrayerHandler } = pluginApi.core;
-  const preserve = PrayerHandler.isActivated(player, PrayerHandler.PRESERVE);
+  const preserve = preserving(player);
   const stretched = Boolean(player.getAttribute(ATTR_BOOST_CYCLE_PRESERVED));
   const now = boostClock();
   // Not running yet: after a login it resumes from the segment saved at logout, on the same tick
@@ -654,10 +654,16 @@ function hasDecayingBoost(player) {
   return false;
 }
 
+/** Preserve, or Ruinous Powers' Berserker (Wiki: boosted combat stats last 50% longer), is on. */
+function preserving(player) {
+  const { PrayerHandler } = pluginApi.core;
+  return PrayerHandler.isActivated(player, PrayerHandler.PRESERVE) === true || PrayerHandler.isActivated(player, PrayerHandler.BERSERKER) === true;
+}
+
 /** Whether Preserve is on and has been for 15 seconds. */
 function preserveWarm(player, now) {
   const { PrayerHandler } = pluginApi.core;
-  if (!PrayerHandler.isActivated(player, PrayerHandler.PRESERVE)) return false;
+  if (!preserving(player)) return false;
   return now - Number(player.getAttribute(ATTR_PRESERVE_SINCE)) >= PRESERVE_WARMUP_MS;
 }
 
@@ -670,6 +676,7 @@ function notePreserveWarm(player, now) {
  * turned off (after its warm-up) under 13 seconds before. The 13 seconds run to the cycle's end
  * `cycleEnd`, as the drain timer counts them, though the tick processing it may come a little after;
  * a Preserve warm after that end (a cycle held by an area) counts from now.
+ * Berserker uses the same stretch: `preserving` already counts it.
  */
 function preserveStretchesCycle(player, now, cycleEnd) {
   if (player.getAttribute(ATTR_BOOST_CYCLE_PRESERVED)) return false;
@@ -681,7 +688,8 @@ function preserveStretchesCycle(player, now, cycleEnd) {
 }
 
 function notePreserveActivated({ player, prayerId }) {
-  if (prayerId === pluginApi.core.PrayerHandler.PRESERVE) player.setAttribute(ATTR_PRESERVE_SINCE, boostClock());
+  const { PRESERVE, BERSERKER } = pluginApi.core.PrayerHandler;
+  if (prayerId === PRESERVE || prayerId === BERSERKER) player.setAttribute(ATTR_PRESERVE_SINCE, boostClock());
 }
 
 /**
@@ -858,6 +866,8 @@ function registerPotion(definition) {
     // Whether a dose counts towards tracking_potions_sipped: not for the drinks (registerDrink) or
     // potions kept to one area (the raids', the Blood Moon's, Castle Wars').
     sipped: definition.sipped ?? !definition.area,
+    // A beverage (registerDrink): Bottomless Brew does not keep its doses. Potions with an area keep the perk.
+    beverage: definition.beverage === true,
     // Spam lines sent before the potion's own drink line (rsprox: the Sanfew serum's immunity lines).
     leadLines: Array.isArray(definition.leadLines) ? definition.leadLines : [],
     // null: nothing is left once the last dose is drunk.
@@ -931,7 +941,7 @@ function registerContentPotion(request) {
 
 /** A drink that is not a potion (beers, ales, spirits, teas, wines, cocktails): its dose is no sip. */
 function registerDrink(definition) {
-  registerPotion({ ...definition, sipped: false });
+  registerPotion({ ...definition, sipped: false, beverage: true });
 }
 
 // https://oldschool.runescape.wiki/w/Free-to-play_Ironman_guide#Boosts
@@ -941,6 +951,19 @@ registerDrink({ name: "Beer", chains: [[Items.BEER]], emptyItemId: Items.BEER_GL
     heal(player, 1);
     boostSkill(player, Skill.STRENGTH, 1, 0.02);
     lowerSkillByCurrent(player, Skill.ATTACK, 1, 0.06);
+  } });
+
+// Beer tankard (Wiki): heals 4, Strength +(2 + 4% of base), Attack -(2 + 10% of current), the empty
+// Tankard left. rsprox captures (local 1001364 tick 3056, at 49 Attack / 63 Strength): human_eat, sound
+// 2401, two spam lines, Attack 43, Strength 67. The lines are the Wiki's ("You quaff the beer. You feel
+// slightly reinvigorated... but very dizzy too"), split as the recording splits them. Recorded difference:
+// that recording has no "slightly" ("You quaff the beer. You feel reinvigorated...").
+registerDrink({ name: "Beer tankard", chains: [[Items.BEER_TANKARD]], emptyItemId: Items.TANKARD,
+  drink: { messages: () => ["You quaff the beer. You feel slightly reinvigorated...", "...but very dizzy too."] },
+  requiresFoodPermission: true, shareable: false, effect: (player) => {
+    heal(player, 4);
+    boostSkill(player, Skill.STRENGTH, 2, 0.04);
+    lowerSkillByCurrent(player, Skill.ATTACK, 2, 0.1);
   } });
 
 // https://oldschool.runescape.wiki/w/Cider and /w/Brewing
@@ -1889,7 +1912,8 @@ registerPotion({
 
 // ---------------------------------------------------------------- barbarian mixes of the potions above
 // Wiki (Barbarian Training's mix table): a mix drinks as its potion and heals 3 or 6 per dose.
-// Relicym's and magic essence mixes are left out; their mix effects are not implemented.
+// Relicym's mix drinks as the balm and heals 3. Magic essence has no drink of its own; the mix
+// page says Magic +3, and the same table says that mix heals 6.
 
 /** A mix drinking as the registered potion `potionName` (or `effect`), healing `healAmount` per dose. */
 function registerMix(name, potionName, healAmount, twoDose, oneDose, effect) {
@@ -1910,6 +1934,7 @@ function registerMix(name, potionName, healAmount, twoDose, oneDose, effect) {
 const zamorakMix = (player) => applyZamorakBrew(player, (hp) => Math.floor((hp - 1) / 8));
 
 for (const [name, potionName, healAmount, key, effect] of [
+  ["Relicym's mix", "Relicym's balm", 3, "RELICYMS_MIX"],
   ["Attack mix", "Attack potion", 3, "ATTACK_MIX"],
   ["Strength mix", "Strength potion", 3, "STRENGTH_MIX"],
   ["Energy mix", "Energy potion", 3, "ENERGY_MIX"],
@@ -1927,6 +1952,14 @@ for (const [name, potionName, healAmount, key, effect] of [
   ["Zamorak mix", "Zamorak brew", 6, "ZAMORAK_MIX", zamorakMix],
   ["Ancient mix", "Ancient brew", 6, "ANCIENT_MIX"],
 ]) registerMix(name, potionName, healAmount, `${key}_2_`, `${key}_1_`, effect);
+
+// Wiki (Magic essence mix): Magic +3. The mix table's heal for it is 6.
+registerPotion({
+  name: "Magic essence mix",
+  chains: [doseChain("MAGIC_ESSENCE_MIX_2_", "MAGIC_ESSENCE_MIX_1_")],
+  requiresFoodPermission: true,
+  effect: applyMix((player) => boostSkill(player, Skill.MAGIC, 3, 0), 6),
+});
 
 // ---------------------------------------------------------------- Chambers of Xeric gourd potions
 // Not on the Wiki (to check against a capture): the boosts by strength (weak / normal / strong). Wiki:
@@ -2189,7 +2222,7 @@ function processOverload(player) {
   player.setAttribute(ATTR_OVERLOAD_STATE, state);
 }
 
-function handlePotionDrink(player, itemId, slot) {
+function handlePotionDrink(player, itemId, slot, preserveInterface = false) {
   const entry = POTION_BY_ITEM_ID.get(itemId);
   if (!entry || !player) {
     return false;
@@ -2227,7 +2260,7 @@ function handlePotionDrink(player, itemId, slot) {
   timers.extendOrRegister(TimerKey.POTION, 3);
   if (entry.potion.eatingDelay) timers.extendOrRegister(TimerKey.FOOD, 3);
 
-  player.getPacketSender().sendInterfaceRemoval();
+  if (!preserveInterface) player.getPacketSender().sendInterfaceRemoval();
   player.performAnimation(entry.potion.drink?.animation ? new Animation(entry.potion.drink.animation) : DRINK_ANIMATION);
   Sounds.sendSound(player, Sound.DRINK);
 
@@ -2236,7 +2269,11 @@ function handlePotionDrink(player, itemId, slot) {
     && entry.replacementId === entry.potion.emptyItemId
     && player.getPacketSender().getVarbit?.(AUTO_SMASH_VIALS_VARBIT) === 1;
   const replacement = smashVial ? NO_EMPTY_ITEM : entry.replacementId;
-  inventory.setItem(slot, new Item(replacement, replacement === NO_EMPTY_ITEM ? 0 : 1, meta)).refreshItems();
+  // "potions:dose": content may keep the dose (Grid Master's Bottomless Brew), and give the spam line
+  // that then stands in for the doses left.
+  const dose = { player, itemId, name: entry.potion.name, sipped: entry.potion.sipped !== false, beverage: entry.potion.beverage === true, keep: false, keptLine: null };
+  pluginApi.emitCustomEvent("potions:dose", dose);
+  if (!dose.keep) inventory.setItem(slot, new Item(replacement, replacement === NO_EMPTY_ITEM ? 0 : 1, meta)).refreshItems();
   // Live sends the drink lines as spam (filterable): rsprox has "You drink some of your goading
   // potion." and its doses-left lines, the beer and cider lines, "You have finished your potion."
   // and the vial-smash line all as type=spam. A `{ text, game: true }` line is a game message
@@ -2252,6 +2289,8 @@ function handlePotionDrink(player, itemId, slot) {
   if (line) spam(line);
   // Every dose counts, with or without a drink line of its own in potion-drink-lines.json.
   if (!entry.potion.drink?.messages) countSip(player, itemId);
+  // "potions:drinking": the dose is going ahead (every refusal is behind it); its effect follows, then "potions:drunk".
+  pluginApi.emitCustomEvent("potions:drinking", { player, itemId, name: entry.potion.name });
   entry.potion.effect(player);
 
   if (entry.potion.drink?.messages) {
@@ -2263,6 +2302,8 @@ function handlePotionDrink(player, itemId, slot) {
       if (index === 0) countSip(player, itemId);
     });
     if (messages.length === 0) countSip(player, itemId);
+  } else if (dose.keep) {
+    // Nothing was used up: no doses-left or finished line.
   } else if (smashVial) {
     // The finished line, then the smash (rsprox 236/03932.txt:72353-72354, 237/01104.txt:464410; 62 recorded).
     spam("You have finished your potion.");
@@ -2276,6 +2317,7 @@ function handlePotionDrink(player, itemId, slot) {
     const left = dosesOf(entry.replacementId);
     if (left > 0) spam(`You have ${left} ${left === 1 ? "dose" : "doses"} of potion left.`);
   }
+  if (dose.keep && dose.keptLine) spam(dose.keptLine);
   pluginApi.emitCustomEvent("potions:drunk", { player, itemId, name: entry.potion.name, meta });
 
   return true;
@@ -2485,7 +2527,10 @@ function emptyVessel(event) {
   const { CacheDefinitions, Item } = pluginApi.core;
   if (CacheDefinitions.getItem(itemId)?.inventoryActions?.[clickType - 1] !== "Empty") return;
   const family = doseFamily(itemId);
+  const mix = POTION_BY_ITEM_ID.get(itemId);
+  // A two-dose barbarian mix is not in the four-dose enum, so Empty uses the vial the drink already leaves.
   const empty = family && family.doses >= 1 ? family.byDose[0]
+    : mix && mix.doses >= 1 && mix.potion.emptyItemId > 0 ? mix.potion.emptyItemId
     : EMPTYABLE_VIALS.some((name) => CacheDefinitions.getObjId(name) === itemId) ? CacheDefinitions.getObjId("vial_empty") : -1;
   const inventory = player.getInventory();
   if (empty <= 0 || inventory.getItems()[slot]?.getId() !== itemId) return;
@@ -2627,6 +2672,16 @@ function dosesOf(itemId) {
   return match ? Number(match[1]) : 0;
 }
 
+/** Apply an existing potion's gameplay effect without consuming a dose or counting a sip.
+ * Drinks and environmental rewards use the same restoration/immunity rules as potion items. */
+function applyContentEffect(request) {
+  if (!request.player || typeof request.name !== "string" || request.applied) return;
+  const potion = REGISTERED_POTIONS.find(p => p.name === request.name);
+  if (!potion || typeof potion.effect !== "function") return;
+  potion.effect(request.player);
+  request.applied = true;
+}
+
 module.exports = {
   name: "Potions",
   drinkLine,
@@ -2671,6 +2726,7 @@ module.exports = {
     api.registerRunEnergyDrainModifier(staminaDrainModifier);
     api.registerRunEnergyStatusModifier(staminaStatus);
     api.onCustomEvent("potions:apply-stamina", applyStaminaRequest);
+    api.onCustomEvent("potions:apply-effect", applyContentEffect);
     api.onCustomEvent("potions:dose-family", answerDoseFamily);
     api.onCustomEvent("potions:register-copy", registerCopy);
     api.onCustomEvent("potions:register", registerContentPotion);
@@ -2699,8 +2755,8 @@ module.exports = {
     api.onItemAction(drinkFromLaterOp);
     api.onItemAction(emptyVessel);
     api.onItemFirstAction((event) => {
-      const { player, itemId, slot } = event;
-      return handlePotionDrink(player, itemId, slot);
+      const { player, itemId, slot, preserveInterface } = event;
+      return handlePotionDrink(player, itemId, slot, preserveInterface);
     });
     api.onInterfaceActionButton(componentIds(api, HEALTH_ORB_CURE_COMPONENTS), cureFromHealthOrb);
     api.onCustomEvent("skills:current-level-changed", noteDivineDrain);

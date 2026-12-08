@@ -9,6 +9,8 @@ import type { DrawCommand, SceneModel } from "../render/buffer/SceneBuffer";
 import { SceneChunkCache } from "../render/loader/SceneChunkCache";
 import { addSceneModels, addSceneModelsByChunk } from "../render/loader/SdMapDataLoader";
 import { Model } from "../rs/model/Model";
+import { SceneTileModel } from "../rs/scene/SceneTileModel";
+import { hdGroundObjectColor } from "../game/plugins/hd/HdGroundObjectColors";
 
 /**
  * A loc-only rebuild packs the square's scenery chunk by chunk and reuses the chunks whose models
@@ -91,20 +93,23 @@ function canonical(buffer: SceneBuffer): Record<string, string[]> {
                     return [0, 4, 8].map((word) => buffer.vertexBuf.view.getInt32(at + word, true)).join(",");
                 }).join("|"));
             }
-            return JSON.stringify({ instances: command.instances, chunk: command.chunk, triangles });
+            // Compare what the GPU and picking/culling consume, not retained source model objects.
+            const range = buffer.createDrawRange(command);
+            const drawState = Object.fromEntries(Object.entries(range).filter(([key]) => key !== "0" && key !== "1"));
+            return JSON.stringify({ placement: Array.from(buffer.createModelInfoTextureData([command])), drawState, triangles });
         }).sort();
     }
     return out;
 }
 
-function direct(sceneModels: SceneModel[]): SceneBuffer {
-    const buffer = new SceneBuffer(textureLoader, new Map(), 1024);
+function direct(sceneModels: SceneModel[], roofCutawayGeometry = false, hdMaterials = false): SceneBuffer {
+    const buffer = new SceneBuffer(textureLoader, new Map(), 1024, false, hdMaterials, roofCutawayGeometry);
     finishBuild(addSceneModels(hashBuf, textureLoader, buffer, sceneModels, false));
     return buffer;
 }
 
-function byChunk(cache: SceneChunkCache, sceneModels: SceneModel[], square = 1): SceneBuffer {
-    const buffer = new SceneBuffer(textureLoader, new Map(), 1024);
+function byChunk(cache: SceneChunkCache, sceneModels: SceneModel[], square = 1, roofCutawayGeometry = false, hdMaterials = false): SceneBuffer {
+    const buffer = new SceneBuffer(textureLoader, new Map(), 1024, false, hdMaterials, roofCutawayGeometry);
     finishBuild(addSceneModelsByChunk(hashBuf, textureLoader, buffer, sceneModels, false, cache, square));
     return buffer;
 }
@@ -149,6 +154,85 @@ test("packing by chunk draws what packing everything at once draws, cold and reu
     assert.deepEqual(Array.from(warm.result.usedTextureIds), Array.from(cold.result.usedTextureIds));
 });
 
+for (const hdMaterials of [false, true]) test(`a stored square restores ${hdMaterials ? 16 : 12}-byte chunks after animation geometry`, () => {
+    const scene = makeScene();
+    const cache = new SceneChunkCache();
+    // addLocEntities bakes animation geometry before the static chunks in real square builds.
+    const full = direct([scene[0]], false, hdMaterials);
+    const prefixVertices = full.vertexCount(), prefixIndices = full.indices.length;
+    assert.ok(prefixVertices > 0 && prefixIndices > 0);
+    finishBuild(addSceneModelsByChunk(hashBuf, textureLoader, full, scene, false, cache, 1));
+    const expected = byChunk(new SceneChunkCache(), scene, 1, false, hdMaterials);
+    const data = { vertices: full.vertexBuf.byteArray().slice(), indices: Int32Array.from(full.indices) };
+    const chunks = cache.geometryView(1, data.vertices, data.indices)!;
+    assert.ok(chunks.size > 10);
+    const stored = structuredClone({ data, chunks });
+    const placementKeys = new Set(["sceneX", "sceneZ", "heightOffset", "level", "planeCullLevel", "roofTile",
+        "contourGround", "priority", "interactType", "interactId", "hdGroundColor", "hdFaceProfile", "doubleSided"]);
+    for (const chunk of stored.chunks.values()) for (const commands of chunk.fragment.commands) {
+        for (const command of commands) for (const instance of command.instances) {
+            assert.equal("model" in instance, false, "stored commands must not clone decoded model geometry");
+            assert.ok(Object.keys(instance).every(key => placementKeys.has(key)), "only ModelInfo placement metadata is retained");
+        }
+    }
+    structuredClone(data, { transfer: [data.vertices.buffer, data.indices.buffer] });
+    for (const chunk of stored.chunks.values()) {
+        assert.equal(chunk.fragment.vertexBytes.buffer, stored.data.vertices.buffer,
+            "IndexedDB shares the existing vertex buffer rather than duplicating meshes");
+        assert.equal(chunk.fragment.indices.buffer, stored.data.indices.buffer);
+    }
+    assert.ok([...stored.chunks.values()].some(chunk => chunk.fragment.indexBase! > 0));
+    const restored = new SceneChunkCache();
+    restored.store(1, stored.chunks);
+    const warm = countPacking(() => byChunk(restored, scene, 1, false, hdMaterials));
+    assert.equal(warm.packed, 0, "the first update after a disk hit does not repack static models");
+    assert.deepEqual(canonical(warm.result), canonical(expected), "restored fragments must exclude the preceding animation geometry");
+    const changed = scene.slice(1);
+    const update = countPacking(() => byChunk(restored, changed, 1, false, hdMaterials));
+    assert.equal(update.chunks, 1);
+    assert.deepEqual(canonical(update.result), canonical(direct(changed, false, hdMaterials)), "global stored indices are rebased correctly after a chunk changes");
+
+    const bytes = stored.data.vertices.byteLength + stored.data.indices.byteLength;
+    const bounded = new SceneChunkCache(4, bytes - 1);
+    bounded.store(1, stored.chunks);
+    assert.equal(bounded.chunksOf(1), undefined, "views charge the complete retained backing buffers to the memory limit");
+});
+
+test("upper-plane scenery ranges keep a single placement tile for roof culling", () => {
+    const model = models[4];
+    const scene = Array.from({ length: 40 }, (_, i) => sceneModel(model, (i % 5) * 128 + 64, (i % 8) * 128 + 64, {
+        level: 1, planeCullLevel: 1, priority: 1, forceMerge: false, lowDetail: false, sceneHeight: 0,
+        roofTile: [i % 5 + 1, i % 8],
+    }));
+    const stock = direct(scene);
+    const buffer = direct(scene, true);
+    assert.ok(stock.drawCommands.length < buffer.drawCommands.length, "the stock client keeps upper-plane batches merged");
+    assert.ok(stock.drawCommandsLod.length < buffer.drawCommandsLod.length);
+    assert.ok(stock.drawCommands.every(command => !stock.createDrawRange(command).roofTile));
+    const cache = new SceneChunkCache();
+    byChunk(cache, scene);
+    const enabled = countPacking(() => byChunk(cache, scene, 1, true));
+    assert.ok(enabled.packed > 0, "a plugin toggle cannot reuse stock chunk geometry");
+    assert.deepEqual(canonical(enabled.result), canonical(buffer));
+    const disabled = countPacking(() => byChunk(cache, scene));
+    assert.ok(disabled.packed > 0, "disabling the plugin switches back to stock batches");
+    assert.deepEqual(canonical(disabled.result), canonical(stock));
+    for (const list of [buffer.drawCommands, buffer.drawCommandsLod]) {
+        for (const command of list) {
+            const range = buffer.createDrawRange(command);
+            assert.ok(range.roofTile, "the native cutoff needs the placement of every upper-plane range");
+            const [x, y] = range.roofTile!;
+            if (!command.roofTile) {
+                assert.ok(command.instances.every(instance => instance.roofTile?.[0] === x && instance.roofTile?.[1] === y),
+                    "a shared model may only be drawn in a batch whose instances share the same cutoff");
+            }
+        }
+        assert.ok(new Set(list.map(command => buffer.createDrawRange(command).roofTile?.join(","))).size > 1);
+        assert.ok(list.every(command => buffer.createDrawRange(command).roofTile![0] >= 1),
+            "use the original placement, even when the model centre is on another tile");
+    }
+});
+
 test("a changed model repacks only its own chunk", () => {
     const scene = makeScene();
     const cache = new SceneChunkCache();
@@ -191,6 +275,39 @@ test("a model that changes colour at the same place is not mistaken for the old 
     const rebuilt = countPacking(() => byChunk(cache, changed));
     assert.deepEqual(canonical(rebuilt.result), canonical(direct(changed)));
     assert.equal(rebuilt.chunks, 1);
+});
+
+test("a changed tile palette refreshes the HD ground material in a cached chunk", () => {
+    const tile = (hsl: number) => new SceneTileModel(0, 0, -1, 1, 1, 0, 0, 0, 0, 96, 96, 96, 96,
+        hsl, hsl, hsl, hsl, 20000, 20000, 1, 1);
+    const first = hdGroundObjectColor(19824, tile(10000), 3200, 3200, 0)!;
+    const changed = hdGroundObjectColor(19824, tile(20000), 3200, 3200, 0)!;
+    assert.ok(first && changed);
+    assert.notEqual(first.hsl, changed.hsl);
+    const placement = sceneModel(models[0], 128, 128, { interactId: 19824, interactType: InteractType.LOC,
+        lowDetail: false, forceMerge: false, hdGroundColor: first });
+    const cache = new SceneChunkCache();
+    const build = (ground: typeof first | undefined, target = cache) =>
+        byChunk(target, [{ ...placement, hdGroundColor: ground }], 1, false, true);
+    const initial = build(first);
+    const gpu = (buffer: SceneBuffer) => buffer.createModelInfoTextureData(buffer.drawCommands);
+    const unchanged = countPacking(() => build({ ...first }));
+    assert.equal(unchanged.chunks, 0, "equal palette values still reuse their chunk");
+    assert.deepEqual(gpu(unchanged.result), gpu(initial));
+    const fresh = build(changed, new SceneChunkCache());
+    assert.notDeepEqual(gpu(fresh), gpu(initial), "the actual tile palette must affect GPU material bytes");
+    const recolored = countPacking(() => build(changed));
+    assert.deepEqual(gpu(recolored.result), gpu(fresh), "cached ground HSL must refresh to the changed tile's GPU material");
+    assert.equal(recolored.chunks, 1);
+    assert.deepEqual(canonical(recolored.result), canonical(fresh));
+
+    const otherRule = hdGroundObjectColor(19824, tile(20000), 2510, 9286, 0)!;
+    assert.notEqual(otherRule.rule, changed.rule);
+    for (const ground of [{ ...changed, winterOnly: !changed.winterOnly }, changed, otherRule, undefined, { ...first, hsl: 0 }]) {
+        const next = countPacking(() => build(ground));
+        assert.equal(next.chunks, 1, "rule, season and absence are distinct cache inputs");
+        assert.deepEqual(canonical(next.result), canonical(build(ground, new SceneChunkCache())));
+    }
 });
 
 test("squares are cached apart and the oldest are dropped past the limit", () => {

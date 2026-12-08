@@ -1,4 +1,28 @@
 import { ObjStackability } from "../rs/config/objtype/ObjStackability";
+import { toggleDisplayFps } from "./performance/DisplayFps";
+import {
+    DEFAULT_BACKGROUND_FPS,
+    DEFAULT_FOREGROUND_FPS,
+    DEVICE_OPTION_AFK_MINUTES,
+    DEVICE_OPTION_BACKGROUND_FPS,
+    DEVICE_OPTION_FOREGROUND_FPS,
+    DEVICE_OPTION_FULLSCREEN,
+    DEVICE_OPTION_VIEW_DISTANCE,
+    GAME_OPTION_LONG_PRESS,
+    chooseViewDistance,
+    foregroundFpsCap,
+    forgetSavedLoginDefaults,
+    fullscreenChange,
+    loadSavedAfkMinutes,
+    loadSavedBackgroundFps,
+    loadSavedForegroundFps,
+    loadSavedFullscreen,
+    saveAfkMinutes,
+    saveFullscreen,
+    saveBackgroundFps,
+    saveForegroundFps,
+    viewDistanceChosen,
+} from "./settings/allSettingsClient";
 import { GearTextureLoader } from "../custom/items/GearTextureLoader";
 import { subscribePluginMessages } from '../network/serverConnection/domain/pluginMessages';
 import { receiveActorVisual } from '../render/gfx/ActorVisuals';
@@ -27,6 +51,7 @@ import {
     SIDE_JOURNAL_GROUP_ID,
 } from "../common/ui/sideJournal";
 import {
+    isIos,
     isMobileChatKeyboardFocused,
     isMobileMode,
     isTouchDevice,
@@ -61,6 +86,8 @@ import {
     VARBIT_FOLLOWEROPS_DEPRIORITISED,
     VARBIT_HOTKEY_CANNOT_CLOSE_SIDEPANEL,
     VARBIT_KEYBINDING_ESC_TO_CLOSE,
+    VARBIT_CAMERA_ZOOM_MOUSE_DISABLED,
+    VARBIT_MINIMENU_LONG_PRESS,
     VARBIT_MOUSECAM_DISABLED,
     VARBIT_WORLDSWITCHER_DISABLE_CONFIRMATION,
     VARBIT_STAMINA_ACTIVE,
@@ -247,6 +274,8 @@ import {
     loadScreenBrightness,
     normalizeScreenBrightness,
     saveScreenBrightness,
+    applyPaletteBrightness,
+    WorkerPaletteSync,
 } from "../ui/ScreenBrightness";
 import {
     setHelmSteeringHandler,
@@ -264,7 +293,7 @@ import { runWidgetJsOp, setAction } from "../widgets/custom/dynamicWidgets";
 import { LOGOUT_GROUP, LOGOUT_TAB, WORLDSWITCHER_GROUP, WorldSwitcher } from "./worldswitcher/WorldSwitcher";
 import { isCurrentServer } from "./worldswitcher/worldList";
 import { readLocalStorageItem, writeLocalStorageItem } from "../common/utils/localStorage";
-import { cleanupInterfaceClickTargets, cleanupWidgetClickTarget } from "../widgets/gl/widgets-gl";
+import { cleanupInterfaceClickTargets, cleanupWidgetClickTarget, keepCancelSelectionTarget } from "../widgets/gl/widgets-gl";
 import { layoutWidgets } from "../widgets/layout/WidgetLayout";
 import { sanitizeText } from "../widgets/menu/utils";
 import { Js5RangeClient } from "../rs/cache/js5/Js5RangeClient";
@@ -311,6 +340,8 @@ import { ChatTextMetrics } from "./chat/ChatTextMetrics";
 import { isInTouchScrollLayer } from "./widgets/input/widgetTouchScrollInput";
 import { MobileChatKeyboard } from "./chat/MobileChatKeyboard";
 import { KeyboardButtonProbe } from "./chat/keyboardButtonProbe";
+import { keyboardMenuEntryAt } from "./chat/keyboardMenuTarget";
+import { keyboardTapKindAt, pendingKeyboardTapFor, type KeyboardTapKind } from "./chat/keyboardTap";
 import { collectInputWidgetsAtPoint } from "./widgets/interaction/widgetClickProbe";
 import { isChatboxClickThroughActive } from "./widgets/interaction/chatboxClickThrough";
 import { CombatOptionsController } from "./combat/CombatOptionsController";
@@ -495,10 +526,6 @@ const SCRIPT_HIGHLIGHT_TEXTBOX_DEFAULT = 2465;
 // Chatbox search: its title says whether this one is a spawn search, and 138 closes it.
 const SCRIPT_CHATBOX_SEARCH = 750;
 const SCRIPT_CHATBOX_SEARCH_CLOSE = 138;
-// chatbox:meslayerinput (44) and its container (39). A server-run search (GE, bank) opens the
-// soft keyboard outside the touch that started it, which iOS refuses; tapping the text line is
-// the trusted gesture that brings it back.
-const CHATBOX_INPUT_UIDS: ReadonlySet<number> = new Set([(162 << 16) | 39, (162 << 16) | 44]);
 
 // Use shared OSRS rotation scale
 
@@ -629,9 +656,28 @@ export class OsrsClient {
     // These store engine-level settings like audio volume, brightness, etc.
     clientOptions: Map<number, number> = new Map();
     gameOptions: Map<number, number> = new Map();
+    private readonly loginDefaultsForgotten = forgetSavedLoginDefaults();
     // Device option 6 (screen brightness) starts from the saved setting, so the Settings slider
     // shows it.
-    deviceOptions: Map<number, number> = new Map([[DEVICE_OPTION_SCREEN_BRIGHTNESS, loadScreenBrightness()]]);
+    deviceOptions: Map<number, number> = new Map([
+        [DEVICE_OPTION_SCREEN_BRIGHTNESS, loadScreenBrightness()],
+        [DEVICE_OPTION_FOREGROUND_FPS, loadSavedForegroundFps() || DEFAULT_FOREGROUND_FPS],
+        [DEVICE_OPTION_BACKGROUND_FPS, loadSavedBackgroundFps() || DEFAULT_BACKGROUND_FPS],
+        [DEVICE_OPTION_AFK_MINUTES, loadSavedAfkMinutes()],
+        [DEVICE_OPTION_FULLSCREEN, loadSavedFullscreen()],
+    ]);
+    /** Max background FPS. Undefined keeps the hidden-tab cap of 30. 0 is Unlimited. */
+    backgroundFpsLimit?: number;
+    /** The palette starts at the saved brightness too, before the first icon is drawn. */
+    private readonly paletteSeeded = applyPaletteBrightness(gammaFromScreenBrightness(loadScreenBrightness()));
+    /** Minimap and world map tiles are drawn in the map workers, which keep their own palette. */
+    private readonly workerPalette = new WorkerPaletteSync(
+        (gamma) => this.workerPool.setPaletteBrightness(gamma),
+        () => {
+            this.clearMinimapImageUrls();
+            this.clearWorldMapImages();
+        },
+    );
 
     // Client-side gameplay/UI preferences that affect input semantics.
     // Exposed for UI semantics (e.g., tap-to-drop, left-click menu). Shift-click drop is
@@ -639,9 +685,12 @@ export class OsrsClient {
     settings: {
         leftClickOpensMenu: boolean;
         tapToDrop: boolean;
+        /** "Scroll wheel can change zoom distance": false while varbit 6357 is set. */
+        scrollWheelZoomEnabled: boolean;
     } = {
         leftClickOpensMenu: false,
         tapToDrop: false,
+        scrollWheelZoomEnabled: true,
     };
     minimenuBlockModes: number[] = [];
     minimenuOrderEdit: boolean = false;
@@ -756,6 +805,11 @@ export class OsrsClient {
      * Default true per OSRS reference.
      */
     renderSelf: boolean = true;
+
+    /** `::displayfps`: shows or hides the frame-rate readout (kept as the Display FPS setting). */
+    toggleDisplayFps(): void {
+        toggleDisplayFps(this.runeLite.configManager);
+    }
 
     /** True while the first-person plugin renders the local player's arms and equipment. */
     firstPersonArmsVisible: boolean = false;
@@ -1121,10 +1175,6 @@ export class OsrsClient {
     // Camera behavior
     // When true, disables free-cam and keeps camera focused on Player[0]
     followPlayerCamera: boolean = true;
-    // OSRS-style zoom shape parameters (match vanilla defaults)
-    // Used to convert pitch into camera distance with viewport scaling
-    zoomHeight: number = 256;
-    zoomWidth: number = 320;
     // OSRS `camFollowHeight` (world units): height offset from tile height for camera focal Y.
     // Set via CAM_SETFOLLOWHEIGHT/CAM_GETFOLLOWHEIGHT opcodes.
     camFollowHeight: number = 50;
@@ -1369,6 +1419,8 @@ export class OsrsClient {
         document.addEventListener(
             "keydown",
             (event) => {
+                // A keybind setting waiting for its key takes any key, F-keys included.
+                if ((event.target as HTMLElement | null)?.dataset?.capturesKeys) return;
                 if (handleCommandShortcut(event, this.isLoggedIn())) return;
                 // Capture build-menu chat before tab shortcuts, plugin handlers,
                 // or focus on a non-input component can swallow the event.
@@ -1382,16 +1434,16 @@ export class OsrsClient {
                     event.stopImmediatePropagation();
                     return;
                 }
-                // An open custom panel's declared hotkeys (e.g. F1-F6) come before the side-panel keys.
-                if (this.isLoggedIn() && this.customInterfaces?.handleHotkey(event)) {
-                    event.preventDefault();
-                    event.stopImmediatePropagation();
-                    return;
-                }
-                this.handleSidePanelHotkey(event);
+                // With Key Remapping on, the game's keys come back through onRemappedHotkey.
+                if (!this.inputManager.remapsBeforeHotkeys(event)) this.handleHotkeys(event);
             },
             true,
         );
+        this.bindFullscreen();
+        this.inputManager.onRemappedHotkey = (event) => this.handleHotkeys(event);
+        this.inputManager.onIdleLogout = () => {
+            if (this.isLoggedIn()) this.performLogout();
+        };
         this.varcPersistence = new VarcPersistence({
             getVarManager: () => this.varManager,
         });
@@ -2419,6 +2471,7 @@ export class OsrsClient {
             },
             setGameOption: (optionId: number, value: number) => {
                 self.gameOptions.set(optionId, value);
+                if (optionId === GAME_OPTION_LONG_PRESS) self.inputManager.setMinimenuLongPressMs(value);
 
                 // Modern OSRS: CS2 scripts call gameoption_set with values from enum_981 lookup
                 // enum_981 maps percentage (0-100 varp) → 0-100 output (non-linear curve)
@@ -2492,6 +2545,25 @@ export class OsrsClient {
                         break;
                     case DEVICE_OPTION_SCREEN_BRIGHTNESS:
                         self.applyScreenBrightness(storedValue);
+                        break;
+                    case DEVICE_OPTION_FOREGROUND_FPS:
+                        self.applyForegroundFps(storedValue);
+                        break;
+                    case DEVICE_OPTION_VIEW_DISTANCE:
+                        if (viewDistanceChosen(self.cs2Vm.runningScriptIds())) {
+                            chooseViewDistance(self.runeLite.configManager, storedValue);
+                        }
+                        break;
+                    case DEVICE_OPTION_AFK_MINUTES:
+                        self.inputManager.setIdleLogoutMinutes(storedValue);
+                        saveAfkMinutes(storedValue);
+                        break;
+                    case DEVICE_OPTION_BACKGROUND_FPS:
+                        self.applyBackgroundFps(storedValue);
+                        break;
+                    case DEVICE_OPTION_FULLSCREEN:
+                        saveFullscreen(storedValue);
+                        self.applyFullscreen(storedValue);
                         break;
                 }
             },
@@ -2596,8 +2668,17 @@ export class OsrsClient {
             this.mobileChatKeyboard.show(hint, keyboardType);
         };
         this.cs2Vm.context.hideMobileKeyboard = () => this.mobileChatKeyboard.hide();
-        // iOS permits keyboard focus in touchend, before the frame loop runs the script.
+        // iOS permits keyboard focus in a user activation before the frame loop runs the script.
         const keyboardButtons = new KeyboardButtonProbe((id) => this.cs2Vm.context.loadScript(id));
+        const keyboardTapAt = (x: number, y: number): KeyboardTapKind | undefined => {
+            const widgetManager = this.widgetManager;
+            if (!this.isLoggedIn() || !widgetManager) return undefined;
+            return keyboardTapKindAt(
+                collectInputWidgetsAtPoint(widgetManager, x, y),
+                keyboardButtons,
+                (uid) => widgetManager.isEffectivelyHidden(uid),
+            );
+        };
         this.inputManager.onCanvasTouchStart = (x, y) => {
             if (!this.isLoggedIn() || this.menuOpen || (this.renderer.canvas as any)?.__ui?.menu?.open) return false;
             const hits = collectInputWidgetsAtPoint(this.widgetManager, x, y);
@@ -2611,21 +2692,40 @@ export class OsrsClient {
             return false;
         };
         this.inputManager.onCanvasTouchCancel = () => this.widgetInteraction.clearWidgetInteractionState();
+        // Safari 27 opens the keyboard only for a focus made inside the tap's click, not its
+        // touchend. Keeping the default lets the browser deliver that click for keyboard taps.
+        let pendingKeyboardTap: "button" | "chat" | "menu" | undefined;
+        if (isIos) {
+            this.inputManager.onCanvasTapKeepsDefault = (x, y) => {
+                const menuOpen =
+                    this.menuOpen || (this.renderer.canvas as any)?.__ui?.menu?.open;
+                const kind = menuOpen ? undefined : keyboardTapAt(x, y);
+                const menu = keyboardMenuEntryAt(this.renderer.canvas, x, y);
+                const toggleWillClose = this.mobileChatKeyboard.toggleWillClose;
+                pendingKeyboardTap = pendingKeyboardTapFor(kind, toggleWillClose);
+                // The main chat button's "Start chatting" row runs the same toggle as the button,
+                // so it must not keep a click that would reopen what the row just closed.
+                if (pendingKeyboardTap === undefined && kind === undefined && menu
+                    && !(menu === "toggle" && toggleWillClose)) {
+                    pendingKeyboardTap = "menu";
+                }
+                return pendingKeyboardTap !== undefined;
+            };
+            this.inputManager.onCanvasTapClick = () => {
+                const kind = pendingKeyboardTap;
+                pendingKeyboardTap = undefined;
+                if (!kind) return;
+                this.mobileChatKeyboard.showFromGesture();
+            };
+        }
         this.inputManager.onCanvasTouchTap = (x, y) => {
-            const widgetManager = this.widgetManager;
-            if (!this.isLoggedIn() || !widgetManager) return;
-            const hits = collectInputWidgetsAtPoint(widgetManager, x, y);
-            for (let i = hits.length - 1; i >= 0; i--) {
-                const widget = hits[i];
-                if (widgetManager.isEffectivelyHidden((widget?.uid ?? 0) | 0)) continue;
-                if (keyboardButtons.widgetShowsKeyboard(widget)) {
+            switch (keyboardTapAt(x, y)) {
+                case "button":
                     this.mobileChatKeyboard.show();
                     return;
-                }
-                if (CHATBOX_INPUT_UIDS.has((widget?.uid ?? 0) | 0)) {
+                case "chat":
                     this.mobileChatKeyboard.showFromGesture();
                     return;
-                }
             }
         };
 
@@ -2722,6 +2822,10 @@ export class OsrsClient {
         this.widgetManager.onWidgetUnregistered = (uid) => {
             const glCanvas = (this.renderer as any)?.getWidgetsGLCanvas?.();
             if (glCanvas) cleanupWidgetClickTarget(glCanvas, uid);
+        };
+        this.widgetManager.onWidgetRebuildKept = (before, after) => {
+            const glCanvas = (this.renderer as any)?.getWidgetsGLCanvas?.();
+            if (glCanvas) keepCancelSelectionTarget(glCanvas, before, after);
         };
 
         this.playerAnimController = new PlayerAnimController(
@@ -4695,14 +4799,25 @@ export class OsrsClient {
         this.cs2Vm.run(script, args, []);
     }
 
-    /** Switch the side panel for a keybinding's key (F-keys and Esc). */
-    private handleSidePanelHotkey(event: KeyboardEvent): void {
+    /** A custom panel's hotkeys, then the side panel's. True when the key goes no further. */
+    private handleHotkeys(event: KeyboardEvent): boolean {
+        // An open custom panel's declared hotkeys (e.g. F1-F6) come before the side-panel keys.
+        if (this.isLoggedIn() && this.customInterfaces?.handleHotkey(event)) {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            return true;
+        }
+        return this.handleSidePanelHotkey(event);
+    }
+
+    /** Switch the side panel for a keybinding's key (F-keys and Esc). True when the key goes no further. */
+    private handleSidePanelHotkey(event: KeyboardEvent): boolean {
         const shortcut = this.resolveKeyShortcut(event);
         if (!this.isLoggedIn() || event.repeat || shortcut === undefined) {
-            return;
+            return false;
         }
         if ((event.key === "Escape" || event.code === "Escape") && this.escapeLeavesSidePanel()) {
-            return;
+            return false;
         }
 
         // A hotkey, Esc included, closes its own open side panel unless "Side panel can be
@@ -4710,7 +4825,9 @@ export class OsrsClient {
         const keepsPanelOpen = this.varManager?.getVarbit(VARBIT_HOTKEY_CANNOT_CLOSE_SIDEPANEL) === 1;
         this.switchToTab(shortcut, false, !keepsPanelOpen);
         event.preventDefault();
-        if (event.key !== "Escape") event.stopImmediatePropagation();
+        if (event.key === "Escape") return false;
+        event.stopImmediatePropagation();
+        return true;
     }
 
     /**
@@ -4924,12 +5041,45 @@ export class OsrsClient {
         this.audioVarp.applyMasterVolume();
     }
 
+    /**
+     * Full screen (setting 241, device option 17). The cache script flips the option inside the
+     * click. A reload cannot enter fullscreen until the next click, and that click is left to
+     * finish first so turning the row off does not flash the window open.
+     */
+    private bindFullscreen(): void {
+        if (typeof document === "undefined") return;
+        document.addEventListener("fullscreenchange", () => {
+            if (document.fullscreenElement != null) return;
+            if ((this.deviceOptions.get(DEVICE_OPTION_FULLSCREEN) ?? 0) !== 1) return;
+            this.deviceOptions.set(DEVICE_OPTION_FULLSCREEN, 0);
+            saveFullscreen(0);
+        });
+        if (loadSavedFullscreen() !== 1 || typeof window === "undefined") return;
+        const onGesture = () => {
+            window.removeEventListener("pointerdown", onGesture, true);
+            queueMicrotask(() => this.applyFullscreen(this.deviceOptions.get(DEVICE_OPTION_FULLSCREEN) ?? 0));
+        };
+        window.addEventListener("pointerdown", onGesture, true);
+    }
+
+    private applyFullscreen(value: number): void {
+        if (typeof document === "undefined") return;
+        const action = fullscreenChange(value, document.fullscreenElement != null);
+        const request = document.documentElement.requestFullscreen?.bind(document.documentElement);
+        if (action === "enter" && request) void request().catch(() => {});
+        else if (action === "exit") void document.exitFullscreen?.().catch(() => {});
+    }
+
     /** The Settings "Screen brightness" slider (device option 6, 0..100): saved, and the scene's gamma follows. */
     applyScreenBrightness(value: number): void {
         const brightness = normalizeScreenBrightness(value);
         this.deviceOptions.set(DEVICE_OPTION_SCREEN_BRIGHTNESS, brightness);
         saveScreenBrightness(brightness);
-        if (this.renderer) this.renderer.brightness = gammaFromScreenBrightness(brightness);
+        const gamma = gammaFromScreenBrightness(brightness);
+        if (this.renderer) this.renderer.brightness = gamma;
+        // Item icons and interface models are drawn from the palette, which follows the setting too.
+        applyPaletteBrightness(gamma, this.renderer);
+        this.workerPalette.request(gamma);
         this.screenBrightnessListener?.(brightness);
     }
 
@@ -4939,6 +5089,32 @@ export class OsrsClient {
     /** The current Settings "Screen brightness" (0..100). */
     getScreenBrightness(): number {
         return this.deviceOptions.get(DEVICE_OPTION_SCREEN_BRIGHTNESS) ?? loadScreenBrightness();
+    }
+
+    /** Max foreground FPS. 999 is Unlimited and adds no cap. An unset option is left alone. */
+    applyForegroundFps(value: number): void {
+        const cap = foregroundFpsCap(value);
+        if (cap === null) return;
+        this.setTargetFps(cap);
+        saveForegroundFps(value);
+    }
+
+    /** Max background FPS while the tab is hidden. 999 is Unlimited. An unset option keeps 30. */
+    applyBackgroundFps(value: number): void {
+        const cap = foregroundFpsCap(value);
+        if (cap === null) return;
+        this.backgroundFpsLimit = cap;
+        saveBackgroundFps(value);
+    }
+
+    /** Saved All Settings values, applied once the renderer and the performance config exist. */
+    private applySavedDisplayOptions(): void {
+        const fps = loadSavedForegroundFps();
+        if (fps > 0) this.applyForegroundFps(fps);
+        const background = loadSavedBackgroundFps();
+        if (background > 0) this.applyBackgroundFps(background);
+        const minutes = this.deviceOptions.get(DEVICE_OPTION_AFK_MINUTES) ?? 0;
+        if (minutes > 0) this.inputManager.setIdleLogoutMinutes(minutes);
     }
 
     private applyInterfaceScalingPercentDeviceOption(value: number): void {
@@ -4955,6 +5131,8 @@ export class OsrsClient {
         const varManager = this.varManager;
         if (!varManager) return;
         this.settings.leftClickOpensMenu = varManager.getVarp(VARP_MOUSE_BUTTONS) === 1;
+        this.settings.scrollWheelZoomEnabled = varManager.getVarbit(VARBIT_CAMERA_ZOOM_MOUSE_DISABLED) !== 1;
+        this.inputManager.setMinimenuLongPressMs(varManager.getVarbit(VARBIT_MINIMENU_LONG_PRESS) ?? 0);
         const mouseCamEnabled = varManager.getVarbit(VARBIT_MOUSECAM_DISABLED) !== 1;
         if (this.mouseCamEnabled !== mouseCamEnabled) this.mouseCamEnabled = mouseCamEnabled;
         ClientState.followerOpsLowPriority = varManager.getVarbit(VARBIT_FOLLOWEROPS_DEPRIORITISED) === 1;
@@ -6838,6 +7016,7 @@ export class OsrsClient {
 
                 // Show denial message to player via game message (type 0)
                 chatHistory.addMessage("game", reason);
+                this.inputManager.noteIdleLogoutRefused();
             }
         });
 
@@ -7143,6 +7322,9 @@ export class OsrsClient {
             this.workerPool.addCacheChunk(index, chunk));
 
         // Initialize worker pool early - it needs cache files but not indices
+        const paletteGamma = gammaFromScreenBrightness(loadScreenBrightness());
+        this.workerPalette.seed(paletteGamma);
+        void this.workerPool.setPaletteBrightness(paletteGamma).catch(() => {});
         this.workerPool.initCache(cache, []);
 
         this.initWorldMapController();
@@ -8084,6 +8266,7 @@ export class OsrsClient {
 
     private applyDisplayDefaults(): void {
         this.renderDistance = clampRenderDistance(this.renderDistance);
+        this.applySavedDisplayOptions();
         try {
             if (this.renderer) {
                 this.renderer.fpsLimit = this.targetFps;

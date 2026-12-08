@@ -61,7 +61,6 @@ import { Model } from "../../../rs/model/Model";
 import { ModelData } from "../../../rs/model/ModelData";
 import { Scene } from "../../../rs/scene/Scene";
 import { getUiScale } from "../../../ui/UiScale";
-import { ClickCrossOverlay } from "../../../ui/devoverlay/ClickCrossOverlay";
 import { GroundItemOverlay } from "../../../ui/devoverlay/GroundItemOverlay";
 import { HealthBarOverlay } from "../../../ui/devoverlay/HealthBarOverlay";
 import { HitsplatOverlay } from "../../../ui/devoverlay/HitsplatOverlay";
@@ -702,7 +701,9 @@ export function checkInteractions(host: WebGLOsrsRendererHost, ): void {
                         host.osrsClient.varManager,
                         host.osrsClient.npcTypeLoader,
                     );
-                    if (transformed) npcType = transformed;
+                    // No active form means no actor, including during stacked-actor menu expansion.
+                    if (!transformed) return;
+                    npcType = transformed;
                 }
                 if (npcType.name === "null" && !host.osrsClient.debugId) return;
                 // A non-interactable NPC adds nothing to the menu, not even Examine.
@@ -1643,17 +1644,7 @@ export function checkInteractions(host: WebGLOsrsRendererHost, ): void {
                         sy,
                     );
                     // No client prediction on click - wait for server
-                    const playerPlane = host.getPlayerBasePlane() | 0;
-                    const clickedPlane = clicked.plane ?? playerPlane;
-                    host.clickCrossOverlay?.spawn(
-                        clicked.tileX | 0,
-                        clicked.tileY | 0,
-                        sx,
-                        sy,
-                        clickedPlane,
-                        undefined,
-                        "yellow",
-                    );
+                    host.spawnClickCross(clicked, { sx, sy }, "yellow");
                 } catch {}
             }
             host.osrsClient.menuOpen = false;

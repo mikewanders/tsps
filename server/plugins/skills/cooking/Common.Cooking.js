@@ -56,6 +56,8 @@ function index() {
       tools: (row.tools ?? []).map(tool),
       xp: row.xp ?? 0,
       timing: row.timing ?? [1, 2],
+      // The loop a production relic batches ("skills:actions-per-cycle"): pies and pizzas are their own.
+      kind: /pie|pizza/.test(row.product) ? "pie" : "make",
     };
     recipesByProduct.set(recipe.productId, recipe);
     for (const { id } of recipe.ingredients) {
@@ -91,11 +93,26 @@ function cookables() {
   return cookablesByRaw;
 }
 
+/** Every recipe these two items both belong to, in data order. */
+function recipesMatching(firstId, secondId) {
+  index();
+  if (firstId === secondId) return [];
+  const seen = new Set();
+  const found = [];
+  for (const id of [firstId, secondId]) {
+    for (const recipe of recipesByIngredient.get(id) ?? []) {
+      if (seen.has(recipe)) continue;
+      seen.add(recipe);
+      if (recipe.ingredients.some((ingredient) => ingredient.id === firstId)
+        && recipe.ingredients.some((ingredient) => ingredient.id === secondId)) found.push(recipe);
+    }
+  }
+  return found;
+}
+
 /** The recipe these two items make, in data order (lowest level first), or null. */
 function recipeWith(firstId, secondId) {
-  index();
-  return (recipesByIngredient.get(firstId) ?? []).find((recipe) =>
-    recipe.ingredients.some(({ id }) => id === secondId) && firstId !== secondId) ?? null;
+  return recipesMatching(firstId, secondId)[0] ?? null;
 }
 
 /** The item-on-item recipe that makes `productId`, or null. */
@@ -205,7 +222,7 @@ function run(player, step) {
 }
 
 module.exports = {
-  init, gameval, cookables, sinewFor, recipeWith, recipeForProduct, doughData, wineData, successChance, level, actionsPerCycle, wearsCookingCape, withArticle,
+  init, gameval, cookables, sinewFor, recipeWith, recipesMatching, recipeForProduct, doughData, wineData, successChance, level, actionsPerCycle, wearsCookingCape, withArticle,
   spam, mesbox, sendVarbit, knives, addXp, run,
   get api() { return api; },
   get core() { return core; },

@@ -1,6 +1,8 @@
 "use strict";
 const C = require("./Context.Hunter"), { H } = C;
 const tasks = require("../data/rumour-data.json"), loot = require("../data/sack-loot.json");
+// The league areas (their ids by key), so a league character only gets a rumour whose creature lives in an area they unlocked.
+const AREA_IDS = Object.fromEntries(Object.entries(require("../../modes/data/league-areas.json").areas).map(([id, area]) => [area.key, Number(id)]));
 const ATTRIBUTE = "hunter.rumours";
 const pendingSacks = new WeakMap();
 // Every sack plays this as it opens, on the tick the loot arrives.
@@ -18,9 +20,19 @@ function masters() {
     [N.GUILD_HUNTER_ORNUS_ADEPT_,57,"adept",50],[N.GUILD_HUNTER_ACO_EXPERT_,72,"expert",55],
     [N.GUILD_HUNTER_TECO_EXPERT_,72,"expert",55],[N.GUILD_HUNTER_WOLF_MASTER_,91,"master",60]];
 }
+/** League rule (Wiki "League region(s)"): a rumour needs one of its regions unlocked. Main characters and rumours with no regions are always open. */
+function leagueOpen(player, task) {
+  if (!task.regions?.length) return true;
+  const profile = { player, league: null };
+  H.api?.emitCustomEvent?.("league:profile", profile);
+  if (profile.league == null) return true;
+  const areas = { player, unlocked: [] };
+  H.api?.emitCustomEvent?.("league:areas", areas);
+  return task.regions.some(key => areas.unlocked.includes(AREA_IDS[key]));
+}
 function eligible(player, task) {
   const N = H.core.NpcIdentifiers;
-  return player.getSkillManager().getMaxLevel(H.core.Skill.HUNTER) >= task.level
+  return leagueOpen(player, task) && player.getSkillManager().getMaxLevel(H.core.Skill.HUNTER) >= task.level
     && (!["CHINCHOMPA","CARNIVOROUS_CHINCHOMPA","EMBERTAILED_JERBOA"].includes(task.npc) || C.questComplete(player,"eagles_peak"))
     && (task.npc !== "SWAMP_LIZARD" || C.questComplete(player,"priest_in_peril"))
     && (task.npc !== "HERBIBOAR" || C.questComplete(player,"bone_voyage") && player.getSkillManager().getMaxLevel(H.core.Skill.HERBLORE) >= 31)
@@ -265,15 +277,45 @@ function open({player,itemId}) {
 /** `hunter:rumours-completed` { player, completed }: how many rumours the player has finished. */
 function completedCount(request){if(request?.player)request.completed=state(request.player).completed|0;}
 /**
- * Guildmaster Apatura's page asks "If the player has completed 50/100/150 Hunters' Rumours:" before her
- * menu; unanswered, the first of them played for everyone. Her notes and key for those milestones aren't
- * implemented (nor the once-each record), so until they are she skips them: her plain menu, as live gives a
- * player below 50 (the user's rev 243 At First Light capture, tick 1329).
+ * Guildmaster Apatura offers one milestone at a time: the tattered request note at 50 rumours, the
+ * guild history excerpt at 100, and her key at 150. Her note is in the chest that key opens. Each is
+ * given once, when its hand-over line plays. Declining leaves it for the next talk. The upstairs
+ * bookshelf she mentions is not here.
  */
 const MILESTONE_CONDITION=/^If the player has completed (\d+) Hunters' Rumours:$/;
-function milestoneCondition({npcId,text}){
-  if(npcId!==H.core.NpcIdentifiers.GUILDMASTER_APATURA)return null;
-  return MILESTONE_CONDITION.test(String(text??"").trim())?false:null;
+const MILESTONES=[
+  {count:50,stepId:"_BmTcK",item:"TATTERED_REQUEST_NOTE"},
+  {count:100,stepId:"EMkU6G",item:"GUILD_HISTORY_EXCERPT"},
+  {count:150,stepId:"TKJl35",item:"APATURAS_KEY"},
+];
+function milestoneRow(count){return MILESTONES.find(row=>row.count===count);}
+function milestoneClaimed(player,row){
+  const s=state(player);
+  if(s.milestones?.[row.count]===true)return true;
+  const itemId=H.core.ItemIdentifiers[row.item];
+  if(itemId!=null&&owns(player,itemId)){if(!s.milestones||typeof s.milestones!=="object")s.milestones={};s.milestones[row.count]=true;return true;}
+  return false;
+}
+function milestoneCondition({player,npcId,text}){
+  if(npcId!==H.core.NpcIdentifiers.GUILDMASTER_APATURA||!player)return null;
+  const match=MILESTONE_CONDITION.exec(String(text??"").trim());
+  if(!match)return null;
+  const row=milestoneRow(Number(match[1]));
+  if(!row)return false;
+  if(milestoneClaimed(player,row))return false;
+  return (state(player).completed|0)>=row.count;
+}
+function milestoneReward(event){
+  if(event?.kind!=="message"||event.handled||!event.player)return;
+  const row=MILESTONES.find(entry=>entry.stepId===event.stepId);
+  if(!row||event.npcId!==H.core.NpcIdentifiers.GUILDMASTER_APATURA)return;
+  const itemId=H.core.ItemIdentifiers[row.item];
+  if(itemId==null||milestoneClaimed(event.player,row))return;
+  if(event.player.getInventory().isFull()){event.player.getInventory().full();event.end=true;return;}
+  event.player.getInventory().adds(itemId,1);
+  const s=state(event.player);
+  if(!s.milestones||typeof s.milestones!=="object")s.milestones={};
+  s.milestones[row.count]=true;
 }
 /**
  * `hunter:verity-introduction` { player, done?, introduced }: whether Verity has explained the rumours to the player,
@@ -286,4 +328,4 @@ function verityIntroduction(request){
   if(request.done===true)s.unlocked=true;
   request.introduced=s.unlocked===true;
 }
-module.exports={ATTRIBUTE,state,VERITY_TUTORIAL,masters,interact,rumour,partPhrase,OFFERS,verity,check,success,open,assign,sackRewards,tasks,completedCount,milestoneCondition,verityIntroduction};
+module.exports={ATTRIBUTE,state,VERITY_TUTORIAL,masters,interact,rumour,partPhrase,OFFERS,verity,check,success,open,assign,sackRewards,tasks,completedCount,milestoneCondition,milestoneReward,verityIntroduction};

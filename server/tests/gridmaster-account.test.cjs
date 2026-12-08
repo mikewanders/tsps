@@ -13,23 +13,30 @@ const { Item } = require("../dist/game/model/Item");
 const { Location } = require("../dist/game/model/Location");
 const { Skill } = require("../dist/game/model/Skill");
 const { SkillManager } = require("../dist/game/content/skill/SkillManager");
-const plugin = require("../plugins/modes/GridMaster.plugin");
+// The character's own units; the grid's, which the mode also attaches, have their own tests.
+const Common = require("../plugins/modes/gridmaster/Common.GridMaster");
+const Grid = require("../plugins/modes/gridmaster/Grid.GridMaster");
+const Account = require("../plugins/modes/gridmaster/Account.GridMaster");
 
 const hooks = { events: [], persisted: [] };
 let worldProfile = null;
 
 before(async () => {
   await CachePipeline.initialize(path.resolve(__dirname, ".."));
-  plugin.register({
+  Grid.sync = () => {}; // sends the grid to the client
+  const api = {
     core: { CacheDefinitions, Item, Location, Skill },
     getSkillManager: () => SkillManager,
     getPluginConfig: (key, fallback) => (key === "GridMaster:enabled" ? true : fallback),
     setWorldProfile: (profile) => { worldProfile = profile; },
     onPlayerLogin: (handler) => { hooks.login = handler; },
     onCanGainExperience: (handler) => { hooks.xp = handler; },
+    registerRunEnergyDrainModifier: (handler) => { hooks.drain = handler; },
     onCustomEvent: (name, handler) => { hooks[name] = handler; },
     emitCustomEvent: (name, payload) => hooks.events.push({ name, payload }),
-  });
+  };
+  assert.ok(Common.init(api));
+  Account(api);
 });
 
 function makePlayer(profile = "gridmaster") {
@@ -42,7 +49,9 @@ function makePlayer(profile = "gridmaster") {
       setMaxLevels: (skill, level) => levels.set(skill, { ...levels.get(skill), level }),
       setCurrentLevels() {},
     }),
+    isPlayer: () => true,
     getProfile: () => profile,
+    getAttribute: () => undefined,
     getInventory: () => ({ add: (item) => items.push([item.getId(), item.getAmount()]) }),
     moveTo(location) { this.location = location; },
   };
@@ -85,4 +94,8 @@ test("5x experience, and the Ironman mode cannot be changed", () => {
   const change = { player: makePlayer(), allowed: true };
   hooks["ironman:change-mode"](change);
   assert.equal(change.allowed, false);
+});
+
+test("running never drains a Grid Master character's energy; a main character's drains", () => {
+  assert.deepEqual([hooks.drain(makePlayer(), 2), hooks.drain(makePlayer("main"), 2)], [0, 2]);
 });

@@ -109,6 +109,7 @@ before(async () => {
   Unlock = require("../plugins/modes/leaguerelics/Unlock.LeagueRelics");
   // The storage containers (the Knapsack): the Tutor asks storage:owned whether a closed one is owned.
   require("../plugins/items/StorageItems.plugin").register(api);
+  require("../plugins/items/StorageItemsMembers.plugin").register(api);
   // The fairy mushroom opens the real fairy ring dials and spirit tree menu.
   require("../plugins/world/FairyRings.plugin").register(api);
   require("../plugins/world/SpiritTrees.plugin").register(api);
@@ -1702,6 +1703,8 @@ test("Evil Eye and Map of Alacrity: the data's areas are the items' submenus, ev
   }
   for (const destination of ALACRITY_DATA.areas.flatMap((entry) => entry.destinations)) {
     // A name can cover several entries (the Slayer Tower's chains, medium and advanced): one has the level.
+    // A row with no `shortcut` has no agility-shortcuts.json entry (the crossing may live elsewhere, e.g. the GodWars plugin): the note says.
+    if (destination.shortcut === undefined) { assert.ok(destination.note, `${destination.name}: a row with no agility-shortcuts.json entry says why`); continue; }
     const named = SHORTCUTS.filter((entry) => entry.name === destination.shortcut);
     assert.ok(named.length > 0, `${destination.name}: the server's ${destination.shortcut}`);
     assert.ok(named.some((entry) => entry.level === destination.level), `${destination.name}: the shortcut's own level`);
@@ -1724,6 +1727,13 @@ test("Map of Alacrity: every destination is open floor to walk from, landed on a
   }
   const picked = ALACRITY_DATA.areas.flatMap((entry) => entry.destinations).filter((destination) => destination.note);
   assert.ok(picked.length >= 15, "the explicit picks keep their note");
+  const rows = ALACRITY_DATA.areas.flatMap((entry) => entry.destinations);
+  assert.equal(rows.length, 78, "74 with an agility-shortcuts.json entry, 4 without (two of those cross in the GodWars plugin)");
+  const rope = rows.find((destination) => destination.name === "God wars dungeon: Saradomin rope");
+  assert.deepEqual([rope.x, rope.y, rope.z], [2912, 5299, 2], "the rope's top on plane 2: plane 0 there is a closed-off map square");
+  const stones = rows.find((destination) => destination.name === "Waterfall: Stepping stones");
+  assert.deepEqual([stones.x, stones.y, stones.shortcut], [2925, 2947, "Stepping stones (Karamja)"], "the stones' south end");
+  assert.equal(rows.find((destination) => destination.name === "Viyeldi caves: Rope").quest, "Legends' Quest");
 });
 
 test("Evil Eye: Teleport's area submenu, carried or worn, lists its destinations; a pick casts the eye's recorded teleport to the tile, and Last-destination goes back", () => {
@@ -1805,12 +1815,12 @@ test("Evil Eye: Mimic stays in Watson's small upstairs room, including Last-dest
     click(player, I.EVIL_EYE, "Teleport");
     pick(player, "Great Kourend");
     pick(player, "Mimic");
-    core.TaskManager.process(); // cast tick 0, before its recorded animation/lock tick
-    relocate(player, new Location(3201, 3200, 0)); // movement interrupts an unlocked cast
-    assert.equal(ticksTo(player, destination, 10), -1, "interrupted cast does not land");
-    assert.deepEqual([player.getLocation().getX(), player.getLocation().getY(), player.getLocation().getZ()],
-      [3201, 3200, 0]);
-    assert.deepEqual(player.getAttribute("league:last-destination:evil-eye"), last, "cancel does not replace remembered arrival");
+    core.TaskManager.process(); // cast tick 0, before its recorded animation
+    player.getMovementQueue().requestWalk(new Location(3201, 3200, 0));
+    player.getMovementQueue().process();
+    assert.deepEqual([player.getLocation().getX(), player.getLocation().getY()], [3200, 3200], "a walk cannot interrupt the committed item cast");
+    assert.ok(ticksTo(player, destination, 10) > 0, "the item still lands in the room");
+    assert.deepEqual(player.getAttribute("league:last-destination:evil-eye"), last, "arrival keeps the same remembered room");
   });
 });
 
@@ -1886,6 +1896,45 @@ test("Evil Eye: the cast plays live's two synths on its own tick (rsprox.net 109
     assert.ok(ticksTo(player, target) > 0, `landed on ${target.name}`);
     assert.equal(player.sent.sounds.length, 2, "once a cast");
   });
+});
+
+test("recorded relic item teleports stop a queued walk and commit before their first animation", () => {
+  for (const [picks, itemId, data] of [[EVIL_EYE, I.EVIL_EYE, EVIL_EYE_DATA], [MAP_OF_ALACRITY, I.MAP_OF_ALACRITY, ALACRITY_DATA]]) {
+    const player = character(`moving-${itemId}`, "league", picks);
+    const region = data.areas.find((entry) => entry.name === "Varlamore") ?? data.areas[0];
+    const target = region.destinations[0];
+    withLeague({}, () => {
+      click(player, itemId, itemId === I.MAP_OF_ALACRITY ? "Read" : "Teleport", { subOp: data.areas.indexOf(region) });
+      player.getMovementQueue().addStep(3201, 3200, 0);
+      assert.ok(player.getMovementQueue().size() > 0, "a route is queued at the actual destination pick");
+      pick(player, target.name);
+      assert.equal(player.getMovementQueue().size(), 0, "the item cancels the queued walk");
+      assert.equal(player.getMovementQueue().isMovementBlocked(), true, "locked before the first task pass");
+      assert.equal(player.isTeleportingReturn(), true);
+      assert.ok(ticksTo(player, target) > 0, "the registered item handler lands");
+      assert.equal(player.getMovementQueue().isMovementBlocked(), false);
+      assert.equal(player.isTeleportingReturn(), false);
+    });
+  }
+});
+
+test("committed relic item casts release movement on logout or death before their first animation", () => {
+  for (const cancel of [(player) => player.setRegistered(false), (player) => player.setHitpoints(0)]) {
+    const player = character("cancel-eye", "league", EVIL_EYE);
+    const region = area(EVIL_EYE_DATA, "Varlamore");
+    const target = region.destinations[0];
+    withLeague({}, () => {
+      click(player, I.EVIL_EYE, "Teleport", { subOp: EVIL_EYE_DATA.areas.indexOf(region) });
+      pick(player, target.name);
+      assert.equal(player.getMovementQueue().isMovementBlocked(), true);
+      cancel(player);
+      assert.equal(ticksTo(player, target, 8), -1);
+      assert.equal(player.getMovementQueue().isMovementBlocked(), false);
+      assert.equal(player.isTeleportingReturn(), false);
+      assert.equal(player.sent.varbits.get(12393), 0);
+      assert.equal(player.getAttribute("league:last-destination:evil-eye"), undefined, "no arrival remembered");
+    });
+  }
 });
 
 test("Evil Eye: being attacked doesn't stop the cast (rsprox.net 1137 ticks 6238-6254: hit, the cast, a block, the landing)", (t) => {
@@ -2045,6 +2094,18 @@ test("Evil Eye: Amoxliatl is struck through and refused until The Heart of Darkn
     assert.equal(menuOf(player).labels[1], "Amoxliatl", "open once the quest is done (1140)");
     pick(player, "Amoxliatl");
     assert.ok(ticksTo(player, amoxliatl) > 0, "lands by her door");
+  });
+});
+
+test("Evil Eye: Doom of Mokhaiotl is struck through and refused until The Final Dawn is complete (Wiki)", () => {
+  const varlamore = area(EVIL_EYE_DATA, "Varlamore");
+  const player = character("doom-eye", "league", EVIL_EYE);
+  withLeague({}, () => {
+    custom["quest:is-complete"] = [(query) => { if (query.name === "The Final Dawn") query.complete = false; else query.complete = true; }];
+    click(player, I.EVIL_EYE, "Teleport", { subOp: EVIL_EYE_DATA.areas.indexOf(varlamore) });
+    assert.equal(menuOf(player).labels[2], "<str>Doom of Mokhaiotl</str>");
+    pick(player, "Doom of Mokhaiotl");
+    assert.equal(player.sent.messages.at(-1), "You need to complete The Final Dawn to teleport there.");
   });
 });
 
@@ -2333,6 +2394,19 @@ test("Transmute: with the bank toggle a stack's products go to the bank; with th
   assert.equal(inventory.getAmount(I.UNCUT_SAPPHIRE_2), 10, "no transmute");
 });
 
+test("Transmute: the spells' Swap-Effect op flips the alchemy toggle; their other ops do not", () => {
+  const player = cases(TRANSMUTE).relic;
+  const click = (child, action) => hooks[`button:${(218 << 16) | child}`]({ player, action });
+  const sent = player.sent.messages.length;
+  click(199, 1);
+  assert.equal(player.sent.messages.length, sent);
+  click(199, 10);
+  const first = player.sent.messages.at(-1);
+  assert.match(first, /Transmute - /);
+  click(200, 10);
+  assert.notEqual(player.sent.messages.at(-1), first, "flipped back");
+});
+
 test("Transmute: the ledger, carried or worn, is endless nature runes; an item used on it shows its row with its own tier in red", () => {
   const who = cases(TRANSMUTE);
   const bypass = (player) => {
@@ -2358,9 +2432,17 @@ test("Transmute: the ledger, carried or worn, is endless nature runes; an item u
   assert.equal(strings.get(4), "1. Logs");
   assert.equal(strings.get(8), "<col=ff3045>5. Maple logs (Current)</col>");
   assert.equal(strings.get(12), "9. Redwood logs");
+  const boxes = [];
+  player.getDialogueManager = () => ({ startDialogues: (chain) => boxes.push(...chain.getDialogues().values()) });
   const none = { player, usedItemId: I.BRONZE_BAR, usedWithItemId: I.TRANSMUTATION_LEDGER, handled: false };
   hooks.onItemOnItem(none);
-  assert.equal(none.handled, false, "the game's own answer");
+  assert.equal(none.handled, true);
+  assert.equal(boxes.at(-1).getText(), "The book doesn't react to that item.", "Wiki transcript: an untransmutable item");
+  strings.clear();
+  assert.equal(itemActions.get("Transmutation ledger").Read({ player }), true);
+  assert.equal(boxes.at(-1).getText(), "The book eminates energy, using items on it will show you more about your new found power.", "Wiki transcript: Reading the ledger");
+  assert.equal(boxes.at(-1).getItemId(), I.TRANSMUTATION_LEDGER);
+  assert.equal(strings.size, 0, "no journal scroll");
 });
 
 test("Transmute: the spells are left alone for a character without the relic, another league's or a main character", (t) => {
@@ -3089,6 +3171,10 @@ test("Bank Heist: live's menu, its 113 banks in live's order, an area not unlock
   for (const other of others(who)) assert.equal(click(other, I.BANKERS_BRIEFCASE, "Teleport").handled, false);
 });
 
+test("Bank Heist: Cam Torum's bank is on the city's plane (#7169)", () => {
+  assert.equal(HEIST_DATA.destinations.find((bank) => bank.name === "Cam Torum").z, 1);
+});
+
 test("Fairy mushroom: live's chat, then the real fairy ring dials (no staff asked) and spirit tree menu; the mushroom's own cast; Tree Gnome Village on unlock", () => {
   const who = cases(NATURES_ACCORD);
   const player = who.relic;
@@ -3106,7 +3192,11 @@ test("Fairy mushroom: live's chat, then the real fairy ring dials (no staff aske
     assert.equal(trees.labels.at(-1), "Cancel", "the trees' own menu");
     const ge = emit("spirit-trees:destinations", { player, list: [] }).list.find((tree) => tree.name === "Grand Exchange");
     assert.ok(ge, "the Grand Exchange tree");
+    player.getMovementQueue().addStep(3201, 3200, 0);
+    assert.ok(player.getMovementQueue().size() > 0);
     pick(player, "Grand Exchange");
+    assert.equal(player.getMovementQueue().size(), 0, "the mushroom stops the queued walk too");
+    assert.equal(player.getMovementQueue().isMovementBlocked(), true);
     core.TaskManager.process();
     assert.equal(player.getAnimation()?.getId(), core.CacheDefinitions.getSeqId("human_fairy_vanish"), "the mushroom's own cast (234/3275)");
     const landed = ticksTo(player, { x: ge.location.getX(), y: ge.location.getY(), z: ge.location.getZ() });
@@ -3168,6 +3258,21 @@ test("Fairy mushroom: live's chat, then the real fairy ring dials (no staff aske
   assert.deepEqual(quests, [["Tree Gnome Village"]], "Wiki: unlocking it autocompletes Tree Gnome Village");
 });
 
+test("Fairy's Flight completes Tree Gnome Village for Reloaded, Raging Echoes and Demonic Pacts, not Trailblazer 2020 (its Kandarin unlock does)", () => {
+  const quests = [];
+  const saved = custom["league:complete-quests"];
+  custom["league:complete-quests"] = [(request) => quests.push(request.quests)];
+  try {
+    for (const type of [2, 4, 5]) {
+      const player = character(`gnome${type}`, "league", {}, type);
+      emit("league:relic-unlocked", { player, league: type, relic: "fairys-flight" });
+    }
+  } finally {
+    custom["league:complete-quests"] = saved;
+  }
+  assert.deepEqual(quests, [["Tree Gnome Village"], ["Tree Gnome Village"]], "types 4 and 5 only");
+});
+
 test("Bank Heist: a guild's levels (current, as its door counts them), the Cooks' Guild bank's diary and Alchemy Guild's Herblore strike it, as live does", () => {
   const who = cases(BANK_HEIST);
   const player = who.relic;
@@ -3203,4 +3308,19 @@ test("Bank Heist: a guild's levels (current, as its door counts them), the Cooks
       custom["diary:is-complete"] = saved;
     }
   });
+});
+
+test("A league's relic items are kept on death in every form; other items, other leagues' relics and mains are not", () => {
+  const keeps = (player, id) => {
+    const event = { player, item: new core.Item(id, 1) };
+    hooks.onShouldKeepItemOnDeath(event);
+    return event.keep === true;
+  };
+  const dp = character("deathkeeper", "league");
+  for (const id of [I.FORAGERS_POUCH, core.CacheDefinitions.getObjId("barbarian_knapsack_closed")]) assert.equal(keeps(dp, id), true, `item ${id}`);
+  assert.equal(keeps(dp, Unlock.grantedItems(Common.relic(DP, 1, 2))[0]), true, "a relic item read from the cache (Evil eye)");
+  assert.equal(keeps(dp, I.SHARK), false);
+  assert.equal(keeps(character("deathraging", "league", {}, 5), I.CRYSTAL_OF_ECHOES), true);
+  assert.equal(keeps(character("deathreloaded", "league", {}, 4), I.RUNE_POUCH), false, "an ordinary item a relic hands out keeps its own rule");
+  assert.equal(keeps(character("deathmain", "main"), I.FORAGERS_POUCH), false);
 });

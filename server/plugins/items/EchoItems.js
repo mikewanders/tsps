@@ -18,4 +18,23 @@ function inDemonicPacts(api, player) {
   return Number(query.league) === DEMONIC_PACTS;
 }
 
-module.exports = { DEMONIC_PACTS, inDemonicPacts };
+/** The Raging Echoes league type: the same items as Demonic Pacts', some with the older effects. */
+const RAGING_ECHOES = 5;
+
+/** Whether `player` is a Raging Echoes league character (LeagueMode's `league:profile`). */
+function inRagingEchoes(api, player) {
+  if (!player?.isPlayer?.()) return false;
+  const query = { player, league: null };
+  api.emitCustomEvent("league:profile", query);
+  return Number(query.league) === RAGING_ECHOES;
+}
+
+/** Whether `player` is a Grid Master character (`gridmaster:is-playing`). */
+function inGridMaster(api, player) {
+  if (!player?.isPlayer?.()) return false;
+  const query = { player, playing: false };
+  api.emitCustomEvent("gridmaster:is-playing", query);
+  return query.playing === true;
+}
+
+module.exports = { DEMONIC_PACTS, RAGING_ECHOES, inDemonicPacts, inRagingEchoes, inGridMaster };

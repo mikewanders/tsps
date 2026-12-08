@@ -570,6 +570,20 @@ test('postquest entry needs a fragment, owns both realms and cleans actors and U
     assert.equal(Site.disturb({ player: f.player, npc: figure }), true);
     assert.equal(Site.sessionOf(f.player), undefined, 'missing fragment does not allocate an area');
     f.player.getInventory().adds(core.ItemIdentifiers.BLACKSTONE_FRAGMENT, 1);
+    // Walking out with the awakening prompt open: Yes must not start the fight or spend the orb.
+    const orb = Common.data.items.awakenerOrb;
+    let yes;
+    Common.api.sendMultiChatboxPrompt = (player, question, first, accept) => { yes = accept; };
+    f.player.getInventory().adds(orb, 1);
+    const stood = f.player.getLocation().clone();
+    f.player.moveTo(new core.Location(2655, 6370, 0));
+    Site.disturb({ player: f.player, npc: figure });
+    f.player.moveTo(new core.Location(3213, 3428, 0));
+    yes();
+    assert.equal(Site.sessionOf(f.player), undefined, 'no fight from afar');
+    assert.equal(f.player.getInventory().getAmount(orb), 1, 'orb kept');
+    f.player.getInventory().delete(orb, 1);
+    f.player.moveTo(stood);
     Site.disturb({ player: f.player, npc: figure });
     const session = Site.sessionOf(f.player);
     assert.ok(session);
@@ -603,6 +617,48 @@ test('postquest entry needs a fragment, owns both realms and cleans actors and U
     assert.equal(f.player.getAttribute(Common.INSIDE_ATTRIBUTE), false);
     assert.equal(f.player.getLocation().getX(), 2656);
     assert.equal(f.player.getLocation().getY(), 6386);
+});
+test('Desert Treasure II disturbs into the ordinary fight without the orb, and its kill hands the death tile to the quest', () => {
+    const f = fixture();
+    const events = [];
+    let eligible = false;
+    Common.init({ core,
+        emitCustomEvent(name, event) {
+            events.push([name, event]);
+            if (name === 'quest:is-complete')
+                event.complete = false;
+            if (name === 'whisperer:quest-eligible')
+                event.allow = eligible;
+        },
+        removeNpc() { },
+        spawnNpc({ id, x, y }) { return f.session.spawn(id, x, y); },
+    });
+    const messages = [];
+    f.player.sendMessage = message => messages.push(message);
+    const figure = f.session.spawn(Common.data.npcs.figure, 2655, 6369);
+    f.player.getInventory().adds(core.ItemIdentifiers.BLACKSTONE_FRAGMENT_2, 1);
+    f.player.getInventory().adds(Common.data.items.awakenerOrb, 1);
+    assert.equal(Site.disturb({ player: f.player, npc: figure }), false, 'outside the chapter the quest player is not let in');
+    eligible = true;
+    let prompted = false;
+    Common.api.sendMultiChatboxPrompt = () => { prompted = true; };
+    assert.equal(Site.disturb({ player: f.player, npc: figure }), true);
+    const session = Site.sessionOf(f.player);
+    assert.ok(session?.quest, 'the quest kill is a session of the boss plugin');
+    assert.equal(prompted, false, 'no awakener orb offer in the quest fight');
+    assert.equal(session.awakened, false);
+    const fight = session.fight;
+    fight.boss.moveTo(new core.Location(2652 - Common.data.site.realmOffset, 6364, 0));
+    fight.finish();
+    fight.boss.moveTo(new core.Location(2652 - Common.data.site.realmOffset, 6364, 0));
+    const { onDeath } = require('../plugins/bosses/whisperer/Fight.Whisperer');
+    onDeath({ npc: fight.boss });
+    const kill = events.find(([name]) => name === 'whisperer:quest-kill')?.[1];
+    assert.deepEqual(kill && { x: kill.x, y: kill.y, z: kill.z }, { x: 2652, y: 6364, z: 0 },
+        'the shadow death tile is handed over as its material twin');
+    assert.equal(events.some(([name]) => name === 'boss:personal-best'), false, 'no personal best for the quest kill');
+    assert.equal(messages.some(message => /Fight duration/.test(message)), false, 'rsprox 1703, 16251: only the kill count');
+    session.end();
 });
 test('the placeholder fragment is not accepted and a real fragment glows only during specials', () => {
     const f = fixture();
@@ -800,7 +856,7 @@ test('existing Combat Achievements counts a normal kill once and restores the ca
     const Data=require('../plugins/achievements/combatachievements/Data.CombatAchievements');
     const Kills=require('../plugins/achievements/combatachievements/Kills.CombatAchievements');
     Data({core});
-    assert.equal(Data.monsterNamed('Whisperer, The').byEvent,false);
+    assert.equal(Data.monsterNamed('Whisperer, The').byEvent,true);
     const f=fixture(), listeners=new Map(), deaths=[];
     const api=new Proxy({core,
         onNpcDeath(handler){deaths.push(handler);},
@@ -1841,4 +1897,51 @@ test('capture 3281: the player stays in the Shadow Realm 2 ticks after seeds and
 });
 test('the Odd Figure respawn keeps the Wiki 30 ticks', () => {
     assert.equal(Common.data.respawnTicks,30);
+});
+test('awakened: five shots, eight special thresholds, 16 souls, five screeches and its own kill count', () => {
+    const f = fixture();
+    f.session.awakened = true;
+    f.boss.setMaxHitpoints(2700);
+    f.boss.setHitpoints(2700);
+    const fight = f.session.fight = new Fight(f.session, f.boss);
+    f.boss.__whispererFight = fight;
+    assert.equal(fight.thresholds.length, 8);
+    assert.equal(fight.rotation.length, 8);
+    assert.deepEqual(fight.pattern('ranged'), ['ranged', 'ranged', 'ranged', 'magic', 'magic']);
+    fight.completed = 2;
+    assert.deepEqual(fight.pattern('ranged'), ['ranged', 'magic', 'magic', 'ranged', 'ranged']);
+    fight.completed = 7;
+    assert.deepEqual(fight.pattern('ranged'), ['ranged', 'magic', 'ranged', 'magic', 'ranged']);
+    fight.sanity = 50;
+    fight.sanityClock = 3;
+    fight.sanityTick();
+    assert.equal(fight.sanity, 50, 'no recovery outside the Shadow Realm');
+    startSpecial(fight, 'souls');
+    assert.equal(fight.special.souls.length, 16);
+    startSpecial(fight, 'screech');
+    assert.equal(fight.special.blasts, 5);
+    startSpecial(fight, 'seeds');
+    assert.equal(fight.special.left, 26);
+    Specials.clear(fight);
+    f.boss.showHitsplat = () => {};
+    fight.enraged = true;
+    fight.attacks = 0;
+    assert.deepEqual(fight.pattern(), ['magic']);
+    fight.attacks = 1;
+    assert.deepEqual(fight.pattern(), ['ranged']);
+    fight.enraged = false;
+    const awarded = [], rules = [];
+    Common.init({ core, emitCustomEvent(name, event) { if (name === 'combat-achievements:complete') awarded.push(event.task); assert.notEqual(name, 'combat-achievements:kill', 'not a normal kill'); }, removeNpc() { } });
+    fight.entrance = () => {};
+    fight.over = true;
+    require('../plugins/bosses/whisperer/Fight.Whisperer').attach({
+        registerNpcCombatMethodProvider() {}, onNpcBeforeDeath() {}, onNpcHitModify() {}, onCombatHitRoll() {},
+        onCustomEvent(name, handler) { if (name === 'npc-drops:chance') handler({ npc: f.boss, rules }); },
+        onNpcDeath(handler) { handler({ npc: f.boss }); },
+    });
+    assert.equal(f.player.getAttribute('whisperer:awakened-kills'), 1);
+    assert.equal(f.player.getAttribute('whisperer:kills') ?? 0, 0);
+    assert.deepEqual(awarded, ['Whispered']);
+    assert.equal(rules[0].multiplier, 3);
+    Common.init({ core, emitCustomEvent() { }, removeNpc() { } });
 });

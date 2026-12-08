@@ -56,6 +56,7 @@ import { PoisonType } from "../../task/impl/CombatPoisonEffect";
 import { CombatConstants } from "./CombatConstants";
 import { Wilderness } from "../wilderness/Wilderness";
 import { PluginManager } from "../../../plugins/PluginManager";
+import { resolveChatHighlights } from "../../../net/protocol/ClientProtocol";
 import type { PluginCanAttackDecision } from "../../../plugins/PluginTypes";
 import { applyIncomingDamageModifiers } from "./EquipmentEffects";
 import { ServerPerf } from "../../../util/ServerPerf";
@@ -273,9 +274,11 @@ export class CombatFactory {
         if (applyProtectionPrayer && !bypassProtectionPrayer) {
 
             // Check if victim is is using correct protection prayer
-            if (PrayerHandler.isActivated(victim, PrayerHandler.getProtectingPrayer(prayerType))) {
+            if (PrayerHandler.isProtecting(victim, prayerType)) {
 
                 hitDamage.multiplyDamage(CombatFactory.protectionPrayerFactor(entity, victim));
+            } else if (PrayerHandler.dampenWeakness(victim, prayerType)) {
+                hitDamage.multiplyDamage(1.1);
             }
         }
         return hitDamage;
@@ -337,10 +340,18 @@ export class CombatFactory {
             ? hit.getProtectionType()
             : hit.getCombatType();
         if (!bypassProtection && protectionType !== undefined) {
-            const prayer = PrayerHandler.getProtectingPrayer(protectionType);
-            if (PrayerHandler.isActivated(victim, prayer)) {
+            if (PrayerHandler.isProtecting(victim, protectionType)) {
                 const reduction = CombatFactory.protectionPrayerFactor(attacker, victim);
-                for (const damage of hits) damage.multiplyDamage(reduction);
+                // The prayer takes its share of each roll before the cap to the victim's health: the
+                // splats share what the unprotected hit would have dealt, so a later splat can use
+                // the health an earlier, now smaller, one leaves.
+                let left = hits.reduce((sum, damage) => sum + damage.getDamage(), 0);
+                for (const damage of hits) {
+                    damage.multiplyDamage(reduction, left);
+                    left -= damage.getDamage();
+                }
+            } else if (PrayerHandler.dampenWeakness(victim, protectionType)) {
+                for (const damage of hits) damage.multiplyDamage(1.1);
             }
         }
         if (typeof hit.markImpactProtectionApplied === "function") {
@@ -468,7 +479,8 @@ export class CombatFactory {
             true,
             false
         );
-        hit.getHits()[0].setDamage(Math.max(0, Math.min(rolled.getDamage(), target.getHitpoints())));
+        hit.getHits()[0].setDamage(Math.max(0, rolled.getDamage()));
+        hit.getHits()[0].capTo(target.getHitpoints());
         hit.updateTotalDamage();
     }
 
@@ -962,7 +974,9 @@ export class CombatFactory {
         primaryTarget: Mobile,
         candidate: Mobile,
         /** Max distance from the primary target; omit when the caller already shaped the area. */
-        spellRadius?: number
+        spellRadius?: number,
+        /** Area attacks that hit in single-way land too (Sol Slam). */
+        anywhere: boolean = false
     ): boolean {
         if (!candidate || candidate === attacker || candidate === primaryTarget) {
             return false;
@@ -983,8 +997,16 @@ export class CombatFactory {
         if (spellRadius !== undefined && !CombatFactory.footprintWithin(primaryTarget.getLocation(), candidate, spellRadius)) {
             return false;
         }
-        if (!AreaManager.inMulti(candidate)) {
+        if (!anywhere && !AreaManager.inMulti(candidate)) {
             return false;
+        }
+        // Single-way land: an "anywhere" area attack still leaves a candidate another player is fighting alone
+        // (canAttack's TARGET_IN_COMBAT rule), or it would steal the kill and the drops.
+        if (anywhere && !AreaManager.inMulti(candidate)) {
+            const holder = candidate.getCombat().getAttacker();
+            if (holder && holder !== attacker && holder.isPlayer() && holder.getHitpoints() > 0) {
+                return false;
+            }
         }
         if (candidate.isNpc() && !candidate.getAsNpc().getCurrentDefinition().isAttackable()) {
             return false;
@@ -1211,11 +1233,17 @@ export class CombatFactory {
                     const poisonSeverity = rangedPoison
                         ? CombatPoisonData.getRangedSeverity(poisonType)
                         : CombatPoisonData.getMeleeSeverity(poisonType);
-                    CombatFactory.poisonEntity(
+                    const poisoned = CombatFactory.poisonEntity(
                         target,
                         poisonSeverity,
-                        poisonType === PoisonType.VENOM ? 2 : 1
+                        poisonType === PoisonType.VENOM ? 2 : 1,
                     );
+                    // Fumus' Vow (Ruinous Powers): the poison's first hit lands at once, a fifth of its severity, when
+                    // the poison took (Wiki: also on a re-poison over a lower severity).
+                    if (poisoned && poisonType !== PoisonType.VENOM && PrayerHandler.isActivated(playerAttacker, PrayerHandler.FUMUS_VOW)) {
+                        const instant = Math.floor(poisonSeverity / 5);
+                        if (instant > 0) target.getCombat().getHitQueue().addPendingDamage([new HitDamage(instant, HitMask.GREEN).setSource(playerAttacker)]);
+                    }
                 }
             }
 
@@ -1358,15 +1386,16 @@ export class CombatFactory {
             other != null && other.getHitpoints() > 0 && registered(other));
     }
 
-    public static poisonEntity(entity: Mobile, poisonSeverity: number, poisonOrbType: number = 1) {
+    /** Whether the poison took: started, or raised over a weaker one (venom always replaces). False for every refusal and for a poison no stronger than the current. */
+    public static poisonEntity(entity: Mobile, poisonSeverity: number, poisonOrbType: number = 1): boolean {
         if (poisonSeverity <= 0) {
-            return;
+            return false;
         }
 
         // Venom can't be re-applied, restacked, or downgraded back to regular
         // poison once active - it only ends via a cure. Matches OSRS.
         if (entity.isVenomed()) {
-            return;
+            return false;
         }
 
         let isVenom = poisonOrbType === 2;
@@ -1379,7 +1408,7 @@ export class CombatFactory {
                 poisonSeverity *= 5;
             }
             if (!isVenom && definition.isPoisonImmune()) {
-                return;
+                return false;
             }
         }
 
@@ -1391,14 +1420,14 @@ export class CombatFactory {
             let player = (entity as Player);
             const protection = player.getCombat().getPoisonClock();
             if (isVenom ? protection.isVenomImmune() : !protection.finished()) {
-                return;
+                return false;
             }
             // Content may make the player immune outright (a league relic): the same question
             // for every status the server applies.
             const status = { target: player, kind: isVenom ? "venom" : "poison", allow: true };
             PluginManager.emitCustomEvent("combat:status-apply", status);
             if (status.allow === false) {
-                return;
+                return false;
             }
             // An accepted venom replaces the ordinary negative poison counter.
             if (isVenom) protection.clearCounter();
@@ -1409,6 +1438,7 @@ export class CombatFactory {
             }
         }
 
+        const raised = isVenom || !alreadyPoisoned || poisonSeverity > entity.getPoisonDamage();
         entity.setVenomed(isVenom);
         // Venom overrides any existing (weaker) poison outright and starts its
         // own escalating curve; regular poison keeps the OSRS re-poison rule of
@@ -1417,6 +1447,7 @@ export class CombatFactory {
         if (!alreadyPoisoned) {
             TaskManager.submit(new CombatPoisonEffect(entity));
         }
+        return raised;
     }
 
     public static disableProtectionPrayers(player: Player, durationSeconds = 5) {
@@ -1456,6 +1487,13 @@ export class CombatFactory {
         return check.allow !== false;
     }
 
+    /** Rebuke (Ruinous Powers, Trailblazer Reloaded): recoil effects deal half as much again, rounded down (Wiki: before the 21 January 2026 Deadman change to 10%). */
+    public static rebuked(player: Mobile, damage: number): number {
+        return player.isPlayer?.() && typeof (player as any).getPrayerActive === "function" && PrayerHandler.isActivated(player.getAsPlayer(), PrayerHandler.REBUKE)
+            ? damage + Math.floor(damage / 2)
+            : damage;
+    }
+
     /**
      * Rebounds ring of recoil damage to the attacker. The ring's 40 charges are
      * tracked per player and its last recoil deals only what is left.
@@ -1471,7 +1509,7 @@ export class CombatFactory {
         if (returnDmg <= 0) {
             return;
         }
-        attacker.getCombat().getHitQueue().addPendingDamage([new HitDamage(returnDmg, HitMask.RED).markReflected().setOrigin("recoil").setSource(player)]);
+        attacker.getCombat().getHitQueue().addPendingDamage([new HitDamage(CombatFactory.rebuked(player, returnDmg), HitMask.RED).markReflected().setOrigin("recoil").setSource(player)]);
 
         if (used + returnDmg >= CombatFactory.RECOIL_RING_CHARGES) {
             player.getEquipment().set(Equipment.RING_SLOT, new Item(-1));
@@ -1496,7 +1534,7 @@ export class CombatFactory {
             return;
         }
         if (CombatFactory.canReceiveRecoil(attacker)) {
-            const returnDmg = Math.max(1, Math.floor(damage * 0.75));
+            const returnDmg = CombatFactory.rebuked(character, Math.max(1, Math.floor(damage * 0.75)));
             attacker.getCombat().getHitQueue().addPendingDamage([new HitDamage(returnDmg, HitMask.RED).markReflected().setOrigin("vengeance").setSource(character)]);
         }
         character.forceChat("Taste vengeance!");
@@ -1609,6 +1647,7 @@ export class CombatFactory {
             player.sendMessage(
                 "@bla@You have received a @red@red skull@bla@! You can no longer use the Protect item prayer!");
             PrayerHandler.deactivatePrayer(player, PrayerHandler.PROTECT_ITEM);
+            PrayerHandler.deactivatePrayer(player, PrayerHandler.RUINOUS_PROTECT_ITEM);
         } else if (type == SkullType.WHITE_SKULL) {
             player.sendMessage("You've been skulled!");
         }
@@ -1653,8 +1692,12 @@ export class CombatFactory {
         }
     }
 
-    /** Ticks an NPC's own attack must have been due before a second player's hit turns it (single-way combat). */
-    private static readonly SINGLE_WAY_RETARGET_TICKS = 8;
+    /**
+     * Ticks an NPC's own attack must have been due before it counts as out of combat again: a hit then
+     * flinches it afresh, and in single-way combat a second player's hit turns it. Wiki (Flinching): "an
+     * 8-tick in-combat timer" from when its retaliation delay ends, or from when it can attack again if it did.
+     */
+    private static readonly NPC_COMBAT_TIMER_TICKS = 8;
 
     static handleRetaliation(attacker: Mobile, target: Mobile) {
         // Auto-retaliation must obey the same viewer-resolved NPC options as a direct Attack.
@@ -1696,12 +1739,15 @@ export class CombatFactory {
         // 229/02787 t765 -> 769, 773 -> 777; 227/01718 t7873 -> 7880 -> 7885. docs/single-combat.md.
         // Ours: the recordings are all 4-tick NPCs (a turn at +12), read as attack speed + 8; and one that
         // never attacked (a safespotted one) has only its flinch to wait out, 8 ticks past it.
-        const npcTurnsInSingle =
+        // The same 8 ticks put an NPC out of combat for the flinch below, whoever hits it.
+        const npcOutOfCombat =
             target.isNpc() &&
+            target.getCombat().ticksSinceAttackReady() >= CombatFactory.NPC_COMBAT_TIMER_TICKS;
+        const npcTurnsInSingle =
+            npcOutOfCombat &&
             attacker.isPlayer() &&
             currentTarget != null &&
-            currentTarget.isPlayer() &&
-            target.getCombat().ticksSinceAttackReady() >= CombatFactory.SINGLE_WAY_RETARGET_TICKS;
+            currentTarget.isPlayer();
 
         if (!hasActiveDifferentTarget || npcCanRetargetInMulti || npcLeavesNpcFight || npcTurnsInSingle) {
             let auto_ret = false;
@@ -1721,7 +1767,9 @@ export class CombatFactory {
                 return;
             }
 
-            if (target.isNpc()) {
+            // Not on a killing hit, whose damage is queued by now: the NPC still takes this tick's step and its
+            // death animation waits for it (NPCDeathTask).
+            if (target.isNpc() && target.getHitpoints() > target.getCombat().getHitQueue().getQueuedDamage()) {
                 target.getMovementQueue().reset();
             }
             // OSRS flinch: whoever was not already mid-fight waits half an attack
@@ -1731,17 +1779,28 @@ export class CombatFactory {
             // on the very next tick regardless of weapon speed.
             // An NPC turning from one player to another in single-way combat flinches too (the captures above:
             // the turn at t182 and the attack at 184, 7885 and 7887).
+            // So does an NPC that still has its target but is out of combat: one that could not get at a
+            // player on a safespot, or has not reached them yet, flinches on each hit that lands once its
+            // attack has been due for 8 ticks, which is what lets a player hit and hide over and over.
+            // Wiki (Flinching): the flinch lasts floor(attack speed / 2) + 8 ticks from the hit, or
+            // attack speed + 8 from an attack the monster did make. docs/single-combat.md.
             if (
                 currentTarget == null ||
                 currentTarget.getHitpoints() <= 0 ||
                 !currentTarget.isRegistered() ||
-                (npcTurnsInSingle && hasActiveDifferentTarget && !npcCanRetargetInMulti)
+                npcOutOfCombat
             ) {
                 const attackSpeed = Math.max(
                     1,
                     CombatFactory.getMethod(target).attackSpeed(target) | 0,
                 );
                 target.getCombat().extendAttackDelay(Math.floor(attackSpeed / 2));
+                // Wiki (Tick manipulation): a player flinching, auto-retaliating while out of combat, delays the
+                // skilling timer by that same retaliation delay: 2-tick fishing and woodcutting with a 2- or
+                // 3-tick weapon (1 tick every other tick).
+                if (target.isPlayer()) {
+                    PluginManager.emitCustomEvent("skills:delay", { player: target, ticks: Math.floor(attackSpeed / 2) });
+                }
             }
             TaskManager.submit(new CombatFactoryTask(1, target, false, () => {
                 if (!attackable()) return;
@@ -1793,6 +1852,15 @@ export class CombatFactory {
             return;
         }
 
+        // A named freeze (an icy breath) may be refused outright, as poison is: content answers the same question.
+        if (kind) {
+            const status = { target: character, kind, allow: true };
+            PluginManager.emitCustomEvent("combat:status-apply", status);
+            if (status.allow === false) {
+                return;
+            }
+        }
+
         // The target area owns movement restrictions here. A veto precedes all new freeze
         // side effects; a neutral/absent policy keeps the existing duration and aftermath path.
         const area = character.getArea();
@@ -1834,7 +1902,8 @@ export class CombatFactory {
         }
         const player = victim.getAsPlayer();
         const hitpoints = player.getHitpoints();
-        if (hitpoints <= 0 || !PrayerHandler.isActivated(player, PrayerHandler.REDEMPTION)) {
+        // Wiki: Vindication is identical to Redemption apart from the name.
+        if (hitpoints <= 0 || !(PrayerHandler.isActivated(player, PrayerHandler.REDEMPTION) || PrayerHandler.isActivated(player, PrayerHandler.VINDICATION))) {
             return;
         }
         const skills = player.getSkillManager();
@@ -1893,8 +1962,11 @@ export class CombatFactory {
             return true;
         }
 
-        // rsprox_transcripts/229/02760.txt:7555 (and 227/00096:101707): a bow with nothing in the ammo slot.
+        // A crossbow, ballista or thrown weapon with nothing to fire (rsprox 229/02760 and 227/00096).
         const NO_AMMO = "There is no ammo left in your quiver.";
+        // A bow with an empty ammo slot (live rev 243, 2026-12-07): the next attack after the last arrows leave.
+        const BOW_NEEDS_ARROWS = resolveChatHighlights("@mes_hl_red@You'll need to equip some suitable arrows to use the bow you're holding.</col>");
+        const emptyAmmo = () => reject(CombatFactory.firesArrows(rangedWeapon) ? BOW_NEEDS_ARROWS : NO_AMMO);
         // rsprox 230/00356.txt:8615 "You can't use that ammo with your crossbow.", 227/00550.txt:395792 "...your bow.".
         const wrongAmmo = () => {
             const weaponName = String(player.getEquipment().getItems()[Equipment.WEAPON_SLOT].getDefinition().getName() ?? "");
@@ -1907,12 +1979,13 @@ export class CombatFactory {
             if (!CombatFactory.usesWeaponSlotAmmo(rangedWeapon) && slotItem != null && slotItem.getId() !== -1 && slotItem.getAmount() > 0) {
                 return wrongAmmo();
             }
-            return reject(NO_AMMO);
+            return emptyAmmo();
         }
 
         if (CombatFactory.usesWeaponSlotAmmo(rangedWeapon)) {
             const weaponSlotItem = player.getEquipment().getItems()[Equipment.WEAPON_SLOT];
             if (weaponSlotItem.getId() == -1 || weaponSlotItem.getAmount() < amountRequired) {
+                // Accepted until a capture replaces it.
                 return reject("You don't have the required amount of ammunition to fire that.");
             }
             return true;
@@ -1920,9 +1993,9 @@ export class CombatFactory {
 
         let ammoSlotItem = player.getEquipment().getItems()[Equipment.AMMUNITION_SLOT];
         if (ammoSlotItem.getId() == -1 || ammoSlotItem.getAmount() <= 0) {
-            return reject(NO_AMMO);
+            return emptyAmmo();
         }
-        // Some, but fewer than the weapon fires at once (a dark bow's two): no recording, our wording.
+        // A dark bow special needs two arrows. One arrow is refused with this line until a capture replaces it.
         if (ammoSlotItem.getAmount() < amountRequired) {
             return reject("You don't have the required amount of ammunition to fire that.");
         }
@@ -2090,8 +2163,8 @@ export class CombatFactory {
         // If we are at 0 ammo remove the item from the equipment completely.
         if (ammoItem.getAmount() <= 0) {
             // The last arrow or bolt goes without a line (rsprox_transcripts/227/00096.txt:101682: the slot
-            // clears, and only the next attempt says "There is no ammo left in your quiver."). Thrown weapons
-            // keep theirs: no recording shows the last one go.
+            // clears). The next attempt is the empty-slot line. The last thrown weapon says this until a
+            // capture replaces it.
             if (slot == Equipment.WEAPON_SLOT) player.sendMessage("You have run out of ammunition!");
             player.getEquipment().set(slot, new Item(-1));
 
@@ -2129,6 +2202,12 @@ export class CombatFactory {
         } else {
             apply();
         }
+    }
+
+    /** A bow whose ammunition is arrows. The empty-slot line names the bow and the arrows. */
+    private static firesArrows(rangedWeapon: RangedWeapon): boolean {
+        const ammo = rangedWeapon?.getAmmunitionData?.() ?? [];
+        return ammo.includes(Ammunition.BRONZE_ARROW) || ammo.includes(Ammunition.RUNE_ARROW);
     }
 
     private static usesWeaponSlotAmmo(rangedWeapon: RangedWeapon): boolean {

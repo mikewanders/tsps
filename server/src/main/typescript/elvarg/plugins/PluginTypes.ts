@@ -59,7 +59,7 @@ export interface PluginPlayerLoginEvent {
   username: string;
   /** True only when login created a player because no saved account exists (or no save for this profile). */
   isNewAccount?: boolean;
-  /** "main", or the world's own character chosen at login: "league" or "hardcore" (persistence/PlayerProfile). */
+  /** "main", or the world's own character chosen at login, such as "league" or "hardcore" (persistence/PlayerProfile). */
   profile?: string;
 }
 
@@ -166,6 +166,8 @@ export interface PluginObjectRouteEvent {
   clickType: number;
   sourceLocation: { x: number; y: number; z: number };
   destination: { x: number; y: number; z: number } | null;
+  /** The inventory item used on the loc, when the walk is for an item use. */
+  itemId?: number;
   /** Additional blocked approach sides, in the object's unrotated local frame. */
   blockAccessFlags?: number;
   /**
@@ -295,6 +297,11 @@ export interface PluginNpcDeathEvent {
 export interface PluginNpcBeforeDeathEvent {
   npc: any;
   preventDeath: boolean;
+  /**
+   * Set by a plugin that plays the death itself from here: the death task then animates on its first run, the
+   * tick after, even if the NPC was walking (NPCDeathTask otherwise waits for it to stand still).
+   */
+  animateAtOnce?: boolean;
 }
 
 /**
@@ -907,6 +914,8 @@ export interface PluginItemActionEvent {
   slot: number;
   clickType: number;
   option?: string;
+  /** A consumable action selected inside an open bank or deposit box. */
+  preserveInterface?: boolean;
   /** The submenu entry's index, 1-based (the wire index plus one). */
   subOpId?: number;
   /** The submenu entry's cache label ("Xeric's Glade" under Rub), set by emitItemAction. */
@@ -1709,6 +1718,7 @@ export interface PluginCoreApi {
   TimedObjectReplacementTask: any;
   TaskManager: any;
   NPCRespawnTask: any;
+  NPCDeathTask: any;
   ItemIdentifiers: any;
   ItemIds: any;
   NpcIdentifiers: any;
@@ -1821,6 +1831,7 @@ export interface PluginCoreApi {
   EndDialogue: any;
   CreationMenu: any;
   PlayerRights: any;
+  PlayerRanks: any;
   Server: any;
   PluginManager: any;
   CustomInterfaceRegistry: any;
@@ -1866,6 +1877,11 @@ export interface PluginModule {
   dependsOn?: string[];
   /** Members content: skipped when the FreeToPlay plugin is enabled. */
   members?: boolean;
+  /**
+   * Names of plugins, members ones too, that a free-to-play world still loads: a world mode that
+   * runs on free worlds names what it is built on. Asked before any plugin registers.
+   */
+  freeWorldPlugins?(getPluginConfig: <T>(key: string, defaultValue?: T) => T | undefined): string[];
   /** False keeps the plugin off unless world.json `plugins` turns it on. */
   enabled?: boolean;
   register(api: PluginApi): void;
