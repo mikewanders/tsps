@@ -11,3 +11,5 @@ server/data/saves/*.json
 *.log
 server/data/definitions/world.local.json
 server/data/definitions/world-admin.token
+server/data/map-edits
+server/data/map-editor-backups

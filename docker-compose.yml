@@ -21,9 +21,11 @@ services:
       - saves:/app/server/data/saves    # accounts and characters
       - logs:/app/server/logs
       - config:/app/config              # world.local.json saved by the world config page
+      - map-edits:/app/server/data/map-edits  # map editor saves (docker/push-map-edits.ps1 copies them in)
 
 volumes:
   caches:
   saves:
   logs:
   config:
+  map-edits:
