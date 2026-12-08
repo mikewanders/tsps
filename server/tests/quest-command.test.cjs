@@ -183,6 +183,26 @@ test("names: a partial name must match one quest", () => {
   assert.match(player.messages.at(-1), /^Usage/);
 });
 
+test("@player sets another online player's quest, and says so to both", () => {
+  const actor = Object.assign(createPlayer(), { getDisplayName: () => "Admin" });
+  const zezima = Object.assign(createPlayer(), { getUsername: () => "zezima", getDisplayName: () => "Zezima" });
+  const players = [zezima];
+  QuestCommand.register({
+    registerCommand() {},
+    onCustomEvent() {},
+    core: { World: { getPlayerByName: (name) => players.find((p) => p.getUsername() === name) ?? null, getPlayers: () => players } },
+  });
+  run(actor, "quest grand tree 160 @zez");
+  assert.equal(grandTree.getStage(zezima), 160, "a unique name prefix finds the player");
+  assert.equal(grandTree.getStage(actor), 0, "the admin's own quest is untouched");
+  assert.equal(zezima.getAttribute("quest.points"), 5);
+  assert.equal(actor.messages.at(-1), "Zezima - The Grand Tree: stage 160 (complete; completes at 160).");
+  assert.match(zezima.messages.at(-1), /^Admin changed your quest: The Grand Tree: stage 160/);
+  run(actor, "quest grand tree reset @nobody");
+  assert.equal(actor.messages.at(-1), "Player nobody is not online.");
+  assert.equal(grandTree.getStage(zezima), 160);
+});
+
 test("::quest all routing: lamps skipped, bankable to the bank, unbankable and bank overflow to the inventory", () => {
   const item = (id, name, amount = 1) => ({
     id, amount,

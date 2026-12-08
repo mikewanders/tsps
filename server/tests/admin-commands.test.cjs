@@ -206,6 +206,26 @@ test("::setlevel sets another player's level and experience, or your own", () =>
   assert.equal(owner.messages.at(-1), "Set Owner's Strength level to 70.");
 });
 
+test("::master and ::reset take another player's name, or do your own skills", () => {
+  const owner = login("Owner", Rights.OWNER);
+  const bob = login("Bob");
+  type(owner, "master bob");
+  assert.equal(bob.getSkillManager().getMaxLevel(Skill.ATTACK), 99);
+  assert.equal(owner.getSkillManager().getMaxLevel(Skill.ATTACK), 1, "your own skills are untouched");
+  assert.equal(owner.messages.at(-1), "Maxed Bob's skills.");
+  assert.equal(bob.messages.at(-1), "Owner maxed your skills.");
+
+  type(owner, "reset @bob");
+  assert.equal(bob.getSkillManager().getMaxLevel(Skill.ATTACK), 1);
+  assert.equal(bob.getSkillManager().getMaxLevel(Skill.HITPOINTS), 10);
+  assert.equal(bob.messages.at(-1), "Owner reset your skills.");
+
+  type(owner, "master nobody");
+  assert.equal(owner.messages.at(-1), "Player nobody is not online.");
+  type(owner, "master"); // no name: your own
+  assert.equal(owner.getSkillManager().getMaxLevel(Skill.ATTACK), 99);
+});
+
 test("::setlevel refuses levels a skill can't have, and skill names it can't tell apart", () => {
   const owner = login("Owner", Rights.OWNER);
   type(owner, "setlevel hitpoints 9");

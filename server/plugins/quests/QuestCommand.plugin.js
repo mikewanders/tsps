@@ -9,13 +9,15 @@
  *   ::quest <name> reset       back to not started
  *   ::quest <name> <stage>     set the stage
  *
+ * End any of these with @<player> to do it to another online player (::quest all @zezima).
+ *
  * <name> is a quest's name or key, any case; part of a name works when only one quest matches
  * ("grand tree"). Quest points follow a quest set below or above its completion stage.
  */
 const QuestRuntime = require("./QuestRuntime");
 const { PlayerRights } = require("../../src/main/typescript/elvarg/game/model/rights/PlayerRights");
 
-const USAGE = "Usage: ::quest all [complete] | ::quest <name> [complete|reset|<stage>]";
+const USAGE = "Usage: ::quest all [complete] | ::quest <name> [complete|reset|<stage>] [@player]";
 
 function normalise(text) {
   return String(text).toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
@@ -149,7 +151,7 @@ function completeAllQuests(api, player) {
 
   const messages = [
     `Quest completion: ${completed} completed, ${alreadyComplete} already complete, ${errors.length} errors.`,
-    `Rewards: ${routing.tally.banked} items sent to your bank, ${routing.tally.skipped} experience items not given.`,
+    `Rewards: ${routing.tally.banked} items sent to the bank, ${routing.tally.skipped} experience items not given.`,
   ];
   if (errors.length) {
     const names = errors.slice(0, 5).join(", ");
@@ -177,22 +179,52 @@ function resetAllQuests(player, quests) {
 
 let api;
 
-function questCommand({ player, parts }) {
-  const args = parts.slice(1);
+/** The online player with this name, or else the only one whose name starts with it. */
+function findOnlinePlayer(name) {
+  const exact = api.core.World.getPlayerByName(name);
+  if (exact) return exact;
+  const wanted = name.toLowerCase();
+  const matches = [];
+  api.core.World.getPlayers().forEach((other) => {
+    const username = other?.getUsername?.();
+    if (typeof username === "string" && username.toLowerCase().startsWith(wanted)) matches.push(other);
+  });
+  return matches.find((other) => other.getUsername().toLowerCase() === wanted) ?? (matches.length === 1 ? matches[0] : null);
+}
+
+/** Splits `... @player name` off the arguments: the player it names (you without one) and the rest. */
+function splitTarget(player, args) {
+  const at = args.findIndex((arg) => String(arg).startsWith("@"));
+  if (at < 0) return { target: player, args };
+  const name = args.slice(at).join(" ").slice(1).trim();
+  return { target: name ? findOnlinePlayer(name) : null, name, args: args.slice(0, at) };
+}
+
+function questCommand({ player: actor, parts }) {
+  const split = splitTarget(actor, parts.slice(1));
+  const player = split.target;
+  if (!player) {
+    actor.sendMessage(split.name ? `Player ${split.name} is not online.` : USAGE);
+    return true;
+  }
+  const other = player !== actor;
+  const tell = (message) => actor.sendMessage(other ? `${player.getDisplayName()} - ${message}` : message);
+  const args = split.args;
   const last = String(args.at(-1) ?? "").toLowerCase();
   const action = last === "complete" || last === "reset" || /^\d+$/.test(last) ? last : null;
   const name = (action ? args.slice(0, -1) : args).join(" ");
   if (!name) {
-    player.sendMessage(USAGE);
+    tell(USAGE);
     return true;
   }
   if (normalise(name) === "all" && (action === null || action === "complete")) {
-    for (const message of completeAllQuests(api, player)) player.sendMessage(message);
+    for (const message of completeAllQuests(api, player)) tell(message);
+    if (other) player.sendMessage(`${actor.getDisplayName()} completed all your quests.`);
     return true;
   }
   const matches = findQuests(name);
   if (matches.length !== 1) {
-    player.sendMessage(matches.length === 0
+    tell(matches.length === 0
       ? `No quest matches "${name}".`
       : `"${name}" matches ${matches.length} quests: ${matches.slice(0, 5).map((quest) => quest.name).join(", ")}${matches.length > 5 ? ", ..." : ""}.`);
     return true;
@@ -201,7 +233,7 @@ function questCommand({ player, parts }) {
   if (action === "complete") {
     if (!quest.complete(player)) {
       // A quest that can't be completed yet (a miniquest whose parent quest isn't done) says so.
-      player.sendMessage(quest.isComplete(player) ? `${quest.name} is already complete.` : `${quest.name} can't be completed yet.`);
+      tell(quest.isComplete(player) ? `${quest.name} is already complete.` : `${quest.name} can't be completed yet.`);
     }
   } else if (action === "reset") {
     // A quest that hands something out (a port task's crate) clears it here, so the reset leaves
@@ -215,7 +247,8 @@ function questCommand({ player, parts }) {
   } else if (action !== null) {
     setStage(player, quest, Number(action));
   }
-  player.sendMessage(describe(player, quest));
+  tell(describe(player, quest));
+  if (other && action !== null) player.sendMessage(`${actor.getDisplayName()} changed your quest: ${describe(player, quest)}`);
   return true;
 }
 

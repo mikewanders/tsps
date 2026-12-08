@@ -794,6 +794,39 @@ function setLevelCommand({ player, parts }) {
   return true;
 }
 
+/** Sets every skill of the command's target (you, or `[player]` after the command) to the level `levelFor` gives. */
+function setAllSkillsCommand({ player, raw, parts }, levelFor, done) {
+  const name = commandTail(raw, parts).replace(/^@/, "");
+  const target = name ? findOnlinePlayer(name) : player;
+  if (!target) {
+    player.sendMessage(`Player ${name} is not online.`);
+    return true;
+  }
+  for (const skill of Skill.values()) {
+    const level = levelFor(skill);
+    target
+      .getSkillManager()
+      .setCurrentLevels(skill, level)
+      .setMaxLevel(skill, level)
+      .setExperience(skill, SkillManager.getExperienceForLevel(level));
+  }
+  WeaponInterfaceManager.assign(target);
+  target.getUpdateFlag().flag(Flag.APPEARANCE);
+  if (target !== player) {
+    target.sendMessage(`${player.getDisplayName()} ${done} your skills.`);
+    player.sendMessage(`${done[0].toUpperCase()}${done.slice(1)} ${target.getDisplayName()}'s skills.`);
+  }
+  return true;
+}
+
+function masterCommand(context) {
+  return setAllSkillsCommand(context, (skill) => SkillManager.getMaxAchievingLevel(skill), "maxed");
+}
+
+function resetSkillsCommand(context) {
+  return setAllSkillsCommand(context, (skill) => (skill === Skill.HITPOINTS ? 10 : 1), "reset");
+}
+
 function getNpcCachedAnimations(npc) {
   return [...new Set([
     npc?.idleSeqId,
@@ -1339,32 +1372,8 @@ module.exports = {
     registerSpellbookCommand("ancients", MagicSpellbook.ANCIENT);
     registerSpellbookCommand("arceuus", MagicSpellbook.ARCEUUS);
 
-    api.registerCommand("master", ({ player }) => {
-      for (const skill of Skill.values()) {
-        const level = SkillManager.getMaxAchievingLevel(skill);
-        player
-          .getSkillManager()
-          .setCurrentLevels(skill, level)
-          .setMaxLevel(skill, level)
-          .setExperience(skill, SkillManager.getExperienceForLevel(level));
-      }
-      WeaponInterfaceManager.assign(player);
-      player.getUpdateFlag().flag(Flag.APPEARANCE);
-      return true;
-    }, PlayerRights.OWNER, "Max all skills");
-
-    api.registerCommand("reset", ({ player }) => {
-      for (const skill of Skill.values()) {
-        const level = skill === Skill.HITPOINTS ? 10 : 1;
-        player
-          .getSkillManager()
-          .setCurrentLevels(skill, level)
-          .setMaxLevel(skill, level)
-          .setExperience(skill, SkillManager.getExperienceForLevel(level));
-      }
-      WeaponInterfaceManager.assign(player);
-      return true;
-    }, PlayerRights.OWNER, "Reset skills");
+    api.registerCommand("master", masterCommand, PlayerRights.OWNER, "Max all skills ([player])");
+    api.registerCommand("reset", resetSkillsCommand, PlayerRights.OWNER, "Reset skills ([player])");
 
     api.registerCommand("setlevel", setLevelCommand, PlayerRights.OWNER, "Set a skill level (skill level [player])");
 
