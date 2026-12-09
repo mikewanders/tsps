@@ -31,6 +31,9 @@ If setup is interrupted, run `npm run setup` again.
 
 Running several branches at once, one worktree each on its own ports: see [docs/worktrees.md](docs/worktrees.md).
 
+To run it in Docker instead, with nothing to install but Docker and git, see
+[docker/README.md](docker/README.md).
+
 ### Local world settings
 
 Create `server/data/definitions/world.local.json` with the settings you want to override from
