@@ -18,7 +18,7 @@ downloads by itself the first time the server starts.
 ## Start it
 
 ```bash
-git clone -b docker-setup https://github.com/mikewanders/tsps.git
+git clone https://github.com/mikewanders/tsps-docker.git tsps
 cd tsps
 cp docker/.env.example .env     # then edit .env: put your username in DEV_USERNAME
 docker compose up -d --build
