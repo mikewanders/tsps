@@ -126,6 +126,12 @@ export class MovementQueue {
      */
     private stepBlocked = false;
     private stepBlockedByEntity = false;
+    /**
+     * Tiles a running tick covers; null is OSRS's two. A plugin raises it for faster travel
+     * (a mount). Beyond two, the player update sends the move as a displacement at run speed.
+     */
+    private runStepsPerTick: number | null = null;
+    private static readonly MAX_RUN_STEPS_PER_TICK = 15;
     private lastSentDestX = Number.MIN_SAFE_INTEGER;
     private lastSentDestY = Number.MIN_SAFE_INTEGER;
     /** Ctrl-click run choice for the current path only; null follows the run setting. */
@@ -590,6 +596,15 @@ export class MovementQueue {
         return false;
     }
 
+    /** Tiles a running tick covers (1-15; the player update's relative move reaches 15), or null for OSRS's two. */
+    public setRunStepsPerTick(steps: number | null): void {
+        this.runStepsPerTick = steps == null ? null : Math.max(1, Math.min(MovementQueue.MAX_RUN_STEPS_PER_TICK, Math.floor(steps)));
+    }
+
+    public getRunStepsPerTick(): number {
+        return this.runStepsPerTick ?? 2;
+    }
+
     public process() {
         this.movedThisCycle = false;
         const heldStep = this.heldStep;
@@ -643,7 +658,7 @@ export class MovementQueue {
         const start = this.character.getLocation();
         let current = start;
         let previous = start;
-        let steps = heldStep || forceOneStepThroughFreeze ? 1 : this.isRunToggled() ? 2 : 1;
+        let steps = heldStep || forceOneStepThroughFreeze ? 1 : this.isRunToggled() ? this.runStepsPerTick ?? 2 : 1;
         let moved = false;
         let stepsMoved = 0;
         this.stepBlocked = false;
@@ -915,7 +930,10 @@ export class MovementQueue {
         }
         if (this.isRunToggled() && stepsMoved >= 2) {
             this.ranThisCycle = true;
-            player.setRunEnergyUnits(player.getRunEnergyUnits() - MovementQueue.runEnergyDrainUnits(player));
+            const drain = MovementQueue.runEnergyDrainUnits(player);
+            // A free run (a modifier made it cost nothing) never stops the run, even at 0 energy.
+            if (drain <= 0) return;
+            player.setRunEnergyUnits(player.getRunEnergyUnits() - drain);
             if (player.getRunEnergyUnits() <= 0) {
                 player.setRunEnergyUnits(0);
                 this.runOverride = null;

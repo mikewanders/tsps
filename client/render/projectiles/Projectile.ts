@@ -51,12 +51,16 @@ export class Projectile {
     endCycle: number;
     endCycleExact: number;
 
-    readonly slope: number;
+    slope: number;
     readonly impactSpotId?: number;
 
     private readonly startPos: number;
-    private readonly sourceHeightUnits: number;
+    private sourceHeightUnits: number;
+    /** The height it was launched with, which tethering to the caster measures from. */
+    private readonly launchHeightUnits: number;
     private destinationHeight: number;
+    /** The height above the target it was launched to land at, which liftDestination raises from. */
+    private readonly launchDestinationHeight: number;
 
     currentX: number;
     currentY: number;
@@ -103,6 +107,7 @@ export class Projectile {
         this.targetY = config.targetY;
         this.targetGroundZ = config.targetGroundZ;
         this.destinationHeight = config.endHeight;
+        this.launchDestinationHeight = config.endHeight;
         this.targetZ = this.targetGroundZ - this.destinationHeight;
 
         this.startCycle = config.startCycle;
@@ -110,6 +115,7 @@ export class Projectile {
         this.endCycleExact = Math.max(this.endCycle + 1, config.endCycleExact ?? this.endCycle + 1);
         this.startPos = config.startPos;
         this.sourceHeightUnits = config.sourceHeight;
+        this.launchHeightUnits = config.sourceHeight;
         this.slope = config.slope;
         this.impactSpotId = config.impactSpotId;
 
@@ -284,7 +290,46 @@ export class Projectile {
         this.sourceX = x;
         this.sourceY = y;
         this.sourceZ = z;
+        this.sourceHeightUnits = this.launchHeightUnits;
         this.initialized = false;
+        this.lastSolveTick = NaN;
+    }
+
+    /**
+     * Moves where the projectile leaves from before it flies (a plugin drawing the caster
+     * elsewhere: a ridden creature's mouth). `height` is above the ground at the old source, and
+     * also what a late map load re-measures from. `straight` aims it in a line at the target
+     * instead of the launch angle's arc.
+     */
+    relaunchFrom(x: number, y: number, height: number, { straight = false }: { straight?: boolean } = {}): void {
+        if (this.moving && this.initialized) return;
+        const ground = this.sourceZ + this.sourceHeightUnits;
+        if (straight) {
+            // speedZ = -speed * tan(slope): this slope starts it falling at the rate that lands it
+            // on the target with no acceleration, so it flies in a line.
+            const across = Math.hypot(this.targetX - x, this.targetY - y);
+            const drop = this.targetZ - (ground - height);
+            if (across > 1e-6) this.slope = -Math.atan2(drop, across) / 0.02454369260617026;
+        }
+        this.sourceHeightUnits = height;
+        this.sourceX = x;
+        this.sourceY = y;
+        this.sourceZ = ground - height;
+        this.initialized = false;
+        this.velocitiesInitialized = false;
+        this.lastSolveTick = NaN;
+    }
+
+    /**
+     * Lands it `lift` higher on its target than it was launched to (a plugin drawing the target
+     * above its tile: a rider on a flying mount). It may change in flight, to follow the target.
+     */
+    liftDestination(lift: number): void {
+        const height = this.launchDestinationHeight + lift;
+        if (height === this.destinationHeight) return;
+        this.destinationHeight = height;
+        this.targetZ = this.targetGroundZ - height;
+        this.needsVelocityRefresh = true;
         this.lastSolveTick = NaN;
     }
 

@@ -403,6 +403,7 @@ export function packPlayerActorData(
     writer.data[offset + 3] = PLAYER_INTERACT_BASE + (indexInMap & 0x7fff);
     packActorColorOverride(writer, index, pe.getColorOverride(pid));
     writer.data[offset + 6] = packFadeAndFootprint(0, playerFootprint(pe, pid));
+    writer.data[offset + 7] = Math.round(client.clientPlugins.playerElevation(pid)) & 0xffff;
     return index;
 }
 

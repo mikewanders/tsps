@@ -668,6 +668,16 @@ async function main(): Promise<void> {
     runtime.onInterfaceClosed(OVERLAY_GROUP);
     widgets.get(overlayUid(5)).hidden = false;
     assert.equal(runtime.handleHotkey(key("F1")), false, "a closed overlay has no hotkeys");
+    // A list panel in one tab (Mounts) keeps its rows while an overlay in another tab (the mount's
+    // attacks) opens and closes beside it, and still takes new rows afterwards.
+    runtime.onInterfaceOpened(PART_GROUP);
+    runtime.handleSetText(partUid(2), JSON.stringify([{ id: 1, name: "One" }]));
+    runtime.onInterfaceOpened(OVERLAY_GROUP);
+    runtime.onInterfaceClosed(OVERLAY_GROUP);
+    assert.equal(widgets.get(partUid(10)).text, "One", "the list's rows stay");
+    runtime.handleSetText(partUid(2), JSON.stringify([{ id: 2, name: "Two" }]));
+    assert.equal(widgets.get(partUid(10)).text, "Two", "and it still owns the runtime");
+    runtime.onInterfaceClosed(PART_GROUP);
     const PAGED_GROUP = 30131;
     const pagedUid = (component: number) => (PAGED_GROUP << 16) | component;
     setCustomInterface({

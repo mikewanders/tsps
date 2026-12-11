@@ -265,6 +265,8 @@ export interface ClientPlugin {
     clientReady?(signal: AbortSignal): void;
     scenerySettings?(): ScenerySettings | undefined;
     cosmeticNpcs?(): readonly CosmeticNpc[];
+    /** World units to draw a player above the ground (playerEcs index); 0 or undefined: on it. */
+    playerElevation?(playerEcsIndex: number): number | undefined;
     /** Return true to defer an accepted login's handshake to a plugin. */
     beforeLoginHandshake?(sendHandshake: () => void): boolean;
     /** Extra player headicons; return stable, immutable sprites so textures can be reused. */
@@ -432,6 +434,14 @@ export class ClientPluginManager {
             if (settings) return settings;
         }
         return undefined;
+    }
+
+    playerElevation(playerEcsIndex: number): number {
+        for (const plugin of this.implementing("playerElevation")) {
+            const elevation = plugin.playerElevation!(playerEcsIndex);
+            if (elevation) return elevation;
+        }
+        return 0;
     }
 
     cosmeticNpcs(): readonly CosmeticNpc[] {

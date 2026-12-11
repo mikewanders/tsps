@@ -601,6 +601,7 @@ export class PacketSender {
       return this.sendGameframeTabSetup(218);
     }
     this.rememberSubInterface((161 << 16) | tabId, interfaceId, 1);
+    this.player.getFrameUpdater().clearGroup(interfaceId);
     this.player.getSession().sendClientPacket(encodeWidgetOpenSub((161 << 16) | tabId, interfaceId));
     return this;
   }
@@ -611,6 +612,8 @@ export class PacketSender {
    */
   public sendMagicTabInterface(interfaceId: number): this {
     this.rememberSubInterface((161 << 16) | 82, interfaceId, 1);
+    // A (re)mounted group starts with its cache text, so resend everything written to it.
+    this.player.getFrameUpdater().clearGroup(interfaceId);
     this.player.getSession().sendClientPacket(encodeWidgetOpenSub((161 << 16) | 82, interfaceId));
     return this;
   }

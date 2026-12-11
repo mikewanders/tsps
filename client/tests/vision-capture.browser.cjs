@@ -6,6 +6,7 @@
 // Run: node client/tests/vision-capture.browser.cjs [--url <client URL>]
 //   --user visionbot --pass vision1234 --out shot.png [--yaw 1024 --pitch 300]
 //   [--clip-secs 5 --clip-fps 10 --clip-out clip.mp4]
+//   [--right-click x,y] [--then-click x,y] (opens the right-click menu there, then clicks, before the shot)
 //   [--animation-smoothing on|off] [--check-animation-smoothing 1]
 //   [--check-mobile-keyboard 1] (use --url with ?mobile=1)
 //   [--check-world-map-zoom 1 --world-map-zoom-rounds 3 --world-map-zoom-start-out 0 --world-map-zoom-burst 0 --world-map-pan 0 --world-map-pan-step 15 --world-map-view x,y;x,y] (opens the world map, wheels in/out;
@@ -1292,6 +1293,27 @@ async function main() {
     if (holdSecs > 0) {
       console.log("VISION_READY " + JSON.stringify({ camera: summary.camera ?? null }));
       await sleep(Math.min(holdSecs, 300) * 1000);
+    }
+
+    // --right-click x,y opens the right-click menu at that page point, so the shot shows it.
+    const rightClick = arg("right-click", null);
+    if (rightClick) {
+      const [x, y] = rightClick.split(",").map(Number);
+      await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+      await sleep(200);
+      await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "right", buttons: 2, clickCount: 1 });
+      await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "right", clickCount: 1 });
+      await sleep(500);
+    }
+    // --then-click x,y left-clicks after that (a menu entry), and waits for what it opens.
+    const thenClick = arg("then-click", null);
+    if (thenClick) {
+      const [x, y] = thenClick.split(",").map(Number);
+      await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+      await sleep(200);
+      await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", buttons: 1, clickCount: 1 });
+      await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
+      await sleep(2000);
     }
 
     if (out) {

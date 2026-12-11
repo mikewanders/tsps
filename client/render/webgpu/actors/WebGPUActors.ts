@@ -1096,6 +1096,7 @@ export class WebGPUActors {
         // No server interaction id is written for a cosmetic actor.
         const plane = resolveHeightSamplePlaneForLocal(map, npc.plane, Math.floor(npc.x) & 63, Math.floor(npc.y) & 63);
         this.writer.data[o + 2] = plane | (npc.rotation << 2);
+        this.writer.data[o + 7] = Math.round(npc.elevation ?? 0) & 0xffff;
         const entry = this.actorEntry(state, map, map.timeLoaded, NPC_MODEL_Y_OFFSET, dataIndex, 0, 0, 0, poseRow);
         for (const alpha of [false, true]) {
             const gpu = geometry ? this.geometry?.getOrCreate(`${geometry.key}|${alpha ? "a" : "o"}`,

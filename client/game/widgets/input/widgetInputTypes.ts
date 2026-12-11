@@ -10,7 +10,7 @@ import type { WorldMapController } from "../../worldMap/WorldMapController";
 import type { PlayerDesignController } from "../PlayerDesignController";
 import type { SpellSelectionController } from "../SpellSelectionController";
 import type { WidgetInteractionController } from "../WidgetInteractionController";
-import type { CustomInterfaceRuntime } from "../../../widgets/custom/CustomInterfaceRuntime";
+import type { CustomInterfaceRuntimes } from "../../../widgets/custom/CustomInterfaceRuntimes";
 import type { WidgetActionEvent } from "../widgetActionPayload";
 
 export type WidgetInputState = {
@@ -68,7 +68,7 @@ export type WidgetInputControllerDeps = {
     getWorldMap: () => WorldMapController;
     /** Soft keyboard for chat (the hidden input the mobile layout's keyboard button uses). */
     getChatKeyboard: () => { show(): void; hide(): void };
-    getCustomInterfaces: () => CustomInterfaceRuntime;
+    getCustomInterfaces: () => CustomInterfaceRuntimes;
     getPlayerDesign: () => PlayerDesignController;
     getObjTypeLoader: () => ObjTypeLoader | undefined;
     /** "Mouse buttons: one" (varp 170): a left click opens the menu when it has a choice to offer. */

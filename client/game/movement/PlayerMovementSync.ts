@@ -45,6 +45,10 @@ export interface WorldEntityPlacement {
 export class PlayerMovementSync {
     private readonly states = new Map<number, MovementState>();
     private readonly routeFinder = new OsrsRouteFinder32();
+    /** Players (by server id) whose moves ignore collision, as the server's noclip does (a flying mount). */
+    ignoresCollision: (serverId: number) => boolean = () => false;
+    /** Tiles a running tick covers for a player (OSRS: two). A fast mount covers more, in a straight line. */
+    runTilesPerTick: (serverId: number) => number = () => 2;
     private serverTickMs = 600;
     private keyboardPrediction?: {
         serverId: number;
@@ -132,8 +136,9 @@ export class PlayerMovementSync {
         const index = state.ecsIndex;
         if (this.playerEcs.isForcedMovementActive(index, this.playerEcs.getClientCycle())) return;
         // Use the route finder's tile order, as server movement reconstruction does.
-        const route = this.getKeyboardPath({ x: state.tileX, y: state.tileY }, tiles[tiles.length - 1], state.level, running);
-        const steps = route?.slice(0, running ? 2 : 1).map(step => step.tile);
+        const route = this.getKeyboardPath({ x: state.tileX, y: state.tileY }, tiles[tiles.length - 1], state.level, running, serverId);
+        const runTiles = Math.max(2, this.runTilesPerTick(serverId) | 0);
+        const steps = route?.slice(0, running ? runTiles : 1).map(step => step.tile);
         if (!steps?.length) return;
         if (!this.playerEcs.trimQueuedStepsAfter(index, state.subX, state.subY)) return;
         let previous = { x: state.tileX, y: state.tileY };
@@ -141,7 +146,7 @@ export class PlayerMovementSync {
             const direction = deltaToDirection(tile.x - previous.x, tile.y - previous.y);
             if (direction === undefined) return;
             if (!this.playerEcs.setServerPos(index, (tile.x << 7) + 64, (tile.y << 7) + 64,
-                running ? 2 : 1, directionToOrientation(direction))) return;
+                running ? runTiles : 1, directionToOrientation(direction))) return;
             previous = tile;
         }
         this.playerEcs.setRunning(index, running);
@@ -193,11 +198,16 @@ export class PlayerMovementSync {
         prediction.expired = true;
     }
 
-    private getKeyboardPath(from: TileCoord, to: TileCoord, plane: number, running: boolean): MovementStep[] | undefined {
+    /** The collision a player's route is rebuilt against: none for one that ignores it. */
+    private collisionFor(serverId: number): CollisionFlagAtFn | undefined {
+        return this.getCollisionFlagAt && this.ignoresCollision(serverId) ? () => 0 : this.getCollisionFlagAt;
+    }
+
+    private getKeyboardPath(from: TileCoord, to: TileCoord, plane: number, running: boolean, serverId: number): MovementStep[] | undefined {
         let count = 1;
         if (this.getCollisionFlagAt) {
             count = this.routeFinder.findRouteSize1(from.x, from.y, to.x, to.y,
-                plane, this.getCollisionFlagAt, false);
+                plane, this.collisionFor(serverId)!, false);
             if (count < 0) return undefined;
         }
         const steps: MovementStep[] = [];
@@ -214,6 +224,19 @@ export class PlayerMovementSync {
             }
         }
         return steps;
+    }
+
+    /** One-tile steps straight from one tile to another (diagonal first, as the server walks), at `speed` tiles a tick. */
+    private straightPath(from: TileCoord, to: TileCoord, speed: number): MovementPath {
+        const steps: MovementStep[] = [];
+        let x = from.x, y = from.y;
+        while (x !== to.x || y !== to.y) {
+            const dx = Math.sign(to.x - x), dy = Math.sign(to.y - y);
+            x += dx;
+            y += dy;
+            steps.push({ tile: { x, y }, direction: deltaToDirection(dx, dy)!, run: true, traversal: 2, speed });
+        }
+        return new MovementPath(from, to, steps, false);
     }
 
     receiveUpdate(update: MovementUpdate): { path: MovementPath; teleported: boolean } {
@@ -315,7 +338,19 @@ export class PlayerMovementSync {
             // A server run can be encoded as a single +1,+1 endpoint even when the
             // actual steps were cardinal; using the packed direction directly makes
             // the rendered player cut diagonally through wall corners.
-            path = this.buildRunTargetPath(fromTile, destTile, update.level | 0);
+            path = this.buildRunTargetPath(fromTile, destTile, update.level | 0, update.serverId);
+            tile = destTile;
+            finalSubX = typeof serverSubX === "number" ? serverSubX : (destTile.x << 7) + 64;
+            finalSubY = typeof serverSubY === "number" ? serverSubY : (destTile.y << 7) + 64;
+        } else if (
+            !forcedTeleport &&
+            isRunDisplacement &&
+            chebyshevDist > 2 &&
+            chebyshevDist <= this.runTilesPerTick(update.serverId)
+        ) {
+            // A fast mount's tick: the server moved it this far in a straight line. Glide it there
+            // at that many tiles a tick, rather than snapping as a longer displacement does.
+            path = this.straightPath(fromTile, destTile, chebyshevDist);
             tile = destTile;
             finalSubX = typeof serverSubX === "number" ? serverSubX : (destTile.x << 7) + 64;
             finalSubY = typeof serverSubY === "number" ? serverSubY : (destTile.y << 7) + 64;
@@ -461,7 +496,7 @@ export class PlayerMovementSync {
             // Replaying the server path's old origin makes the player run backwards.
             const target = this.playerEcs.getMovementTarget(ecsIndex);
             const corrected = this.getKeyboardPath({ x: target.x >> 7, y: target.y >> 7 },
-                path.to, resolvedLevel, opts.running);
+                path.to, resolvedLevel, opts.running, prediction.serverId);
             this.playerEcs.clearQueuedSteps(ecsIndex);
             if (corrected) stepsToQueue = corrected;
             else {
@@ -488,7 +523,7 @@ export class PlayerMovementSync {
             const stepSubY = (step.tile.y << 7) + 64;
             const traversal =
                 typeof step.traversal === "number" ? step.traversal | 0 : step.run ? 2 : 1;
-            const factor = traversal === 0 ? 0.5 : traversal === 2 ? 2 : 1;
+            const factor = step.speed ?? (traversal === 0 ? 0.5 : traversal === 2 ? 2 : 1);
             const dirOrientation = directionToOrientation(step.direction) & 2047;
             lastOrientation = dirOrientation;
             const queued = this.playerEcs.setServerPos(
@@ -703,6 +738,7 @@ export class PlayerMovementSync {
         from: { x: number; y: number },
         dest: { x: number; y: number },
         plane: number,
+        serverId: number,
     ): MovementPath {
         const steps: MovementStep[] = [];
         let currX = from.x | 0;
@@ -714,7 +750,7 @@ export class PlayerMovementSync {
             dest.x | 0,
             dest.y | 0,
             plane | 0,
-            this.getCollisionFlagAt as CollisionFlagAtFn,
+            this.collisionFor(serverId) as CollisionFlagAtFn,
             true,
         );
 

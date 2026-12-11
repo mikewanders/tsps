@@ -6,7 +6,7 @@ import type { ScriptEvent } from "../../rs/cs2/Cs2Vm";
 import type { WidgetManager } from "../../widgets/WidgetManager";
 import { shouldTransmitAction } from "../../widgets/WidgetFlags";
 import type { InputManager } from "../InputManager";
-import type { CustomInterfaceRuntime } from "../../widgets/custom/CustomInterfaceRuntime";
+import type { CustomInterfaceRuntimes } from "../../widgets/custom/CustomInterfaceRuntimes";
 import type { PlayerDesignController } from "./PlayerDesignController";
 import type { WidgetInteractionController } from "./WidgetInteractionController";
 import {
@@ -33,7 +33,7 @@ export type WidgetActionRouterDeps = WidgetActionHandlersDeps &
     WidgetActionTradeDeps & {
         getInputManager: () => InputManager | undefined;
         getWidgetInteraction: () => WidgetInteractionController;
-        getCustomInterfaces: () => CustomInterfaceRuntime;
+        getCustomInterfaces: () => CustomInterfaceRuntimes;
         getPlayerDesign: () => PlayerDesignController;
         executeScriptListener: (
             widget: any,

@@ -2364,8 +2364,12 @@ export class PlayerEcs {
                                     !isInteracting &&
                                     ((this.rotationSpeed[i] | 0) as number) !== 0;
                                 if (turnPenalty) var8 = 2;
-                                if (pathLength > 2) var8 = 6;
-                                if (pathLength > 3) var8 = 8;
+                                // A tick of N > 2 tiles (a fast mount) queues N steps: count them in
+                                // runs' worth, so only falling behind, not the speed, triggers catch-up.
+                                const catchUpLength = segFactor > 2.01
+                                    ? Math.ceil(pathLength * 2 / segFactor) : pathLength;
+                                if (catchUpLength > 2) var8 = 6;
+                                if (catchUpLength > 3) var8 = 8;
                                 if ((this.movementDelayCounter[i] | 0) > 0 && pathLength > 1) {
                                     var8 = 8;
                                     this.decrementMovementDelay(i);
@@ -2375,6 +2379,8 @@ export class PlayerEcs {
                                 const traversal = segFactor >= 1.5 ? 2 : segFactor <= 0.5 ? 0 : 1;
                                 if (traversal === 2) var8 = var8 << 1;
                                 else if (traversal === 0) var8 = var8 >> 1;
+                                // Faster than a run (a mount flying N tiles a tick): N/2 times a run's pace.
+                                if (segFactor > 2.01) var8 = Math.round(var8 * segFactor / 2);
 
                                 // Upgrade/downgrade movementSequence based on var8 thresholds
                                 if (var8 >= 8) {

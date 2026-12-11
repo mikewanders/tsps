@@ -151,6 +151,35 @@ test("a dialogue box opened again resends its texts: the client turns 'Click her
   assert.equal(sent(), 2);
 });
 
+test('a side-tab panel opened again resends its texts: the client mounts it with its cache text', () => {
+  // The Mounts panel (::mounts, again or after Back) mounts in the Magic tab with an empty list;
+  // its rows' unchanged JSON was skipped, so the list stayed empty.
+  const { FrameUpdater } = require('../dist/util/FrameUpdater');
+  const frames = [];
+  const updater = new FrameUpdater();
+  const fake = {
+    subInterfaceTargets: new Map(),
+    rememberSubInterface: PacketSender.prototype.rememberSubInterface,
+    player: {
+      getSession: () => ({ sendClientPacket: (frame) => { frames.push(Buffer.from(frame)); return true; } }),
+      getFrameUpdater: () => updater,
+    },
+  };
+  const GROUP = 30140;
+  const DATA = (GROUP << 16) | 5;
+  const sent = () => frames.filter((frame) => frame.includes('[{"id":1}]')).length;
+  for (let open = 0; open < 2; open++) {
+    PacketSender.prototype.sendMagicTabInterface.call(fake, GROUP);
+    PacketSender.prototype.sendString.call(fake, '[{"id":1}]', DATA);
+  }
+  assert.equal(sent(), 2, 'sent with every open of the magic tab panel');
+  PacketSender.prototype.sendTabInterface.call(fake, 3, GROUP);
+  PacketSender.prototype.sendString.call(fake, '[{"id":1}]', DATA);
+  assert.equal(sent(), 3, 'and of any other tab');
+  PacketSender.prototype.sendString.call(fake, '[{"id":1}]', DATA);
+  assert.equal(sent(), 3, 'without reopening, an unchanged text is still skipped');
+});
+
 test('chatbox replacement, explicit close and interface removal notify their previous group', () => {
   const { PluginManager } = require('../dist/plugins/PluginManager');
   const original = PluginManager.emitCustomEvent;

@@ -28,4 +28,6 @@ export interface CosmeticNpc {
     rotation: number;
     seqId: number;
     frameId: number;
+    /** World units above the ground (128 a tile); 0 or absent stands on it. */
+    elevation?: number;
 }

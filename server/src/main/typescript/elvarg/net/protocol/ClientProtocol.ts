@@ -3532,7 +3532,9 @@ export function encodePlayerSync(
     state.movementDx[index] = dx;
     state.movementDy[index] = dy;
     state.movementPlaneDelta[index] = planeDelta;
-    state.nextMovementTypes[index] = planeDelta === 0 && distance > 0 && distance <= 2
+    // A run of more than two tiles (MovementQueue.setRunStepsPerTick, a fast mount) keeps its run
+    // type, so the displacement it is sent as is a run there, not a snap; a teleport has none.
+    state.nextMovementTypes[index] = planeDelta === 0 && distance > 0 && (distance <= 2 || view.movementType === 2)
       ? view.movementType ?? (distance === 2 ? 2 : 1)
       : 0;
   }

@@ -16,6 +16,8 @@ export interface MovementStep {
     traversal?: number;
     // Optional synthetic turn-only step used to mirror vanilla per-turn pacing
     turn?: boolean;
+    /** Tiles a tick this step moves at, beyond a run's two (a fast mount); traversal otherwise. */
+    speed?: number;
 }
 
 export interface MovementPathOptions {

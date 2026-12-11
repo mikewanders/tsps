@@ -404,6 +404,7 @@ export function addUnbatchedNpcRenderData(host: WebGLOsrsRendererHost): void {
             host.actorRenderData[o + 1] = Math.round((npc.y - map.getRenderBaseTileY()) * 128);
             const plane = resolveHeightSamplePlaneForLocal(map, npc.plane, Math.floor(npc.x) & 63, Math.floor(npc.y) & 63);
             host.actorRenderData[o + 2] = plane | (npc.rotation << 2);
+            host.actorRenderData[o + 7] = Math.round(npc.elevation ?? 0) & 0xffff;
             entries.push({ map, ecsId: -1, dataOffset, cosmetic: npc });
         }
 

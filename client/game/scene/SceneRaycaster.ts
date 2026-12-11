@@ -1002,7 +1002,11 @@ export class SceneRaycaster {
                 const interactId = PLAYER_INTERACT_BASE + (indexInMap & 0x7fff);
                 const playerPlane = pe.getLevel(pid) | 0;
                 // The deck scene gives the height; the box goes where the deck is drawn.
-                const groundY = this.sampleStandingHeightAt(px / 128.0, py / 128.0, playerPlane | 0, playerFootprint(pe, pid));
+                // A plugin can lift a player off the ground (a rider on a mount): the box goes where it is drawn.
+                const elevation = this.osrsClient.clientPlugins?.playerElevation(pid) ?? 0;
+                const groundY =
+                    this.sampleStandingHeightAt(px / 128.0, py / 128.0, playerPlane | 0, playerFootprint(pe, pid))
+                    - elevation / 128.0;
                 let worldX = px / 128.0;
                 let worldZ = py / 128.0;
                 const worldViewId = pe.getWorldViewId(pid) | 0;

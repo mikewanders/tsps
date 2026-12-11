@@ -371,6 +371,7 @@ import { ContinuousMovement, type ContinuousMovementRefusal } from "./movement/C
 import { PlayerMovementSync } from "./movement/PlayerMovementSync";
 import { NpcInstanceFlushController } from "./npc/NpcInstanceFlushController";
 import { ClientPluginManager } from "./plugins/ClientPluginManager";
+import type { MountRider } from "./plugins/mount/MountRiders";
 import { createHelmSteeringDeps, handleTileClick, isHeadingTile } from "./sailing/HelmSteering";
 import { headingIndicator } from "./sailing/HeadingIndicator";
 import { retryOnMissingGroup } from "../rs/cache/js5/retryOnMissingGroup";
@@ -427,7 +428,7 @@ import {
 import { WidgetInputController } from "./widgets/WidgetInputController";
 import { WidgetInteractionController } from "./widgets/WidgetInteractionController";
 import { WidgetTransmitProcessor } from "./widgets/WidgetTransmitProcessor";
-import { CustomInterfaceRuntime } from "../widgets/custom/CustomInterfaceRuntime";
+import { CustomInterfaceRuntimes } from "../widgets/custom/CustomInterfaceRuntimes";
 import { PendingInterfaceUpdates } from "../widgets/custom/PendingInterfaceUpdates";
 import { HeldWidgetProperties } from "../widgets/HeldWidgetProperties";
 import { getCustomInterface, setCustomInterface } from "../common/gamemode/GamemodeContentStore";
@@ -969,7 +970,7 @@ export class OsrsClient {
     // Mobile soft-keyboard bridge.
     private mobileChatKeyboard!: MobileChatKeyboard;
     private playerDesign!: PlayerDesignController;
-    private customInterfaces!: CustomInterfaceRuntime;
+    private customInterfaces!: CustomInterfaceRuntimes;
     private combatOptions!: CombatOptionsController;
     private worldMap!: WorldMapController;
     private widgetInteraction!: WidgetInteractionController;
@@ -1017,6 +1018,22 @@ export class OsrsClient {
      * server's Hitpoints XP Rate plugin. A Hitpoints gain divided by it is the OSRS-rate gain.
      */
     hitpointsXpRate = 1;
+    /** The NPC this player rides, from the server's Mounts plugin (-1: none); the Mount plugin draws it. */
+    mountNpcId = -1;
+    /** Its animations while still and while moving (-1: the NPC's own idle and walk). */
+    mountHoverSeqId = -1;
+    mountFlySeqId = -1;
+    /** Tiles a running tick covers while it rides (OSRS runs two): the server moves it that far. */
+    mountTilesPerTick = 2;
+    /** Whether this world has mounts (the server's Mounts plugin said so at login). */
+    mountsAvailable = false;
+    /** The attack animation the ridden creature plays once, from when (performance.now()). */
+    mountAttack: { seqId: number; startedAt: number } | undefined = undefined;
+    /**
+     * The other players in view who ride, by server id (the server's Mounts plugin): what, and the
+     * attack their creature last played. The Mount plugin draws them.
+     */
+    mountRiders = new Map<number, MountRider>();
     /**
      * Hitpoints XP the server paid without the rates since the XP drops last read it (a league
      * relic's bonus), which a predicted hit leaves out.
@@ -1818,7 +1835,7 @@ export class OsrsClient {
     }
 
     private initCustomInterfaces(): void {
-        this.customInterfaces = new CustomInterfaceRuntime({
+        this.customInterfaces = new CustomInterfaceRuntimes({
             widgetManager: this.widgetManager,
             getPointer: () => this.menuOpen || this.inputManager.mouseX < 0 || this.inputManager.mouseY < 0
                 ? undefined : { x: this.inputManager.mouseX, y: this.inputManager.mouseY },
@@ -2863,8 +2880,16 @@ export class OsrsClient {
                 orientationOf: (entityIndex) => this.worldViewManager.getWorldEntity(entityIndex)?.position.orientation,
             },
         );
+        // A flying mount (the server's ::mount, with noclip) moves straight over walls and water:
+        // this player's own route rebuilds and keyboard steps skip collision while it rides.
+        this.playerMovementSync.ignoresCollision = (serverId) =>
+            this.mountNpcId >= 0 && serverId === this.controlledPlayerServerId;
+        // It also flies faster than a run: its moves glide that many tiles a tick instead of snapping.
+        this.playerMovementSync.runTilesPerTick = (serverId) =>
+            this.mountNpcId >= 0 && serverId === this.controlledPlayerServerId ? this.mountTilesPerTick : 2;
         this.continuousMovement = new ContinuousMovement(this.playerEcs, () => this.controlledPlayerServerId,
-            sendMovementInput, (plane, x, y) => this.renderer.getCollisionFlagAt(plane, x, y), this.resolvePlayerPlane);
+            sendMovementInput, (plane, x, y) => this.mountNpcId >= 0 ? 0 : this.renderer.getCollisionFlagAt(plane, x, y),
+            this.resolvePlayerPlane);
         this.playerSyncManager = new PlayerSyncManager({
             ecs: this.playerEcs,
             movementSync: this.playerMovementSync,

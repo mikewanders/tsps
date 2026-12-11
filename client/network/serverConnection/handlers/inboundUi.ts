@@ -23,6 +23,7 @@ import { markChatTransmit, markItemDefinitionsChanged, markMiscTransmit } from "
 import { CustomItemRegistry } from "../../../custom/items/CustomItemRegistry";
 import { getDefinitionArchiveKey } from "../../../custom/archives/ArchivedDefinitionStore";
 import { getClientCycle } from "../timing";
+import { readMountRiderAttack, readMountRiders } from "../../../game/plugins/mount/MountRiders";
 import { cloneRunEnergyState, state } from "../state";
 import {
     BANK_SLOT_COUNT_FALLBACK,
@@ -297,6 +298,47 @@ export function handleInboundUi(msg: any): boolean {
             // Staff world map dots: [x, y, plane, isBot] rows, drawn by the map renderer.
             const g: any = (typeof window !== "undefined" ? window : globalThis) as any;
             if (g.__osrsClient) g.__osrsClient.worldMapPlayers = datasets[0].rows;
+            return true;
+        }
+        if (datasets?.length === 1 && datasets[0].key === "mount") {
+            // What this player rides (server Mounts plugin): [npc, hover animation, flying animation,
+            // tiles a running tick covers], or [-1] for nothing. The Mount plugin draws it.
+            const [npcId, hover, fly, speed] = (datasets[0].rows ?? []).map(Number);
+            const g: any = (typeof window !== "undefined" ? window : globalThis) as any;
+            if (g.__osrsClient) {
+                const riding = Number.isInteger(npcId) && npcId >= 0;
+                g.__osrsClient.mountNpcId = riding ? npcId : -1;
+                g.__osrsClient.mountHoverSeqId = riding && Number.isInteger(hover) ? hover : -1;
+                g.__osrsClient.mountFlySeqId = riding && Number.isInteger(fly) ? fly : -1;
+                g.__osrsClient.mountTilesPerTick = riding && Number.isInteger(speed) && speed > 0 ? speed : 2;
+                // The server sends it at login when its Mounts plugin is on.
+                g.__osrsClient.mountsAvailable = true;
+            }
+            return true;
+        }
+        if (datasets?.length === 1 && datasets[0].key === "mount-attack") {
+            // The ridden creature breathes (server Mounts plugin): [its attack animation]. The
+            // Mount plugin plays it once on the creature, then goes back to flying.
+            const seqId = Number(datasets[0].rows?.[0]);
+            const g: any = (typeof window !== "undefined" ? window : globalThis) as any;
+            if (g.__osrsClient && Number.isInteger(seqId) && seqId >= 0) {
+                g.__osrsClient.mountAttack = { seqId, startedAt: performance.now() };
+            }
+            return true;
+        }
+        if (datasets?.length === 1 && datasets[0].key === "mount-riders") {
+            // The other players in view who ride, and on what (server Mounts plugin); the Mount
+            // plugin draws them.
+            const g: any = (typeof window !== "undefined" ? window : globalThis) as any;
+            const client = g.__osrsClient;
+            if (client) client.mountRiders = readMountRiders(datasets[0].rows ?? [], client.mountRiders ?? new Map());
+            return true;
+        }
+        if (datasets?.length === 1 && datasets[0].key === "mount-rider-attack") {
+            // A rider in view's creature breathes: [their server id, its attack animation].
+            const g: any = (typeof window !== "undefined" ? window : globalThis) as any;
+            const riders = g.__osrsClient?.mountRiders;
+            if (riders) readMountRiderAttack(datasets[0].rows ?? [], riders, performance.now());
             return true;
         }
         if (datasets?.length === 1 && datasets[0].key === "hitpointsXpRate") {

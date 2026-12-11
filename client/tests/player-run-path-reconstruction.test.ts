@@ -60,6 +60,25 @@ assert.equal(path.steps.length, 2);
 assert.notEqual(path.steps[0].direction, MovementDirection.NorthEast);
 assert.deepEqual(path.steps.at(-1)?.tile, { x: 1, y: 1 });
 
+// A player flying a mount (server noclip) runs straight through the same blocked tile.
+movement.ignoresCollision = (serverId) => serverId === 2;
+movement.registerEntity({ serverId: 2, ecsIndex: 1, tile: { x: 0, y: 0 }, level: 0, subX: 64, subY: 64 });
+const flying = movement.receiveUpdate({
+    serverId: 2,
+    ecsIndex: 1,
+    x: (2 << 7) + 64,
+    y: (0 << 7) + 64,
+    level: 0,
+    running: true,
+    moved: true,
+    directions: [MovementDirection.East, MovementDirection.East],
+    traversals: [2],
+}).path;
+assert.deepEqual(flying.steps.at(-1)?.tile, { x: 2, y: 0 });
+assert.ok(flying.steps.every((step) => step.tile.y === 0),
+    "a mounted run crosses the blocked tile in a straight line instead of going round it");
+movement.ignoresCollision = () => false;
+
 const start = { x: 3081, y: 3506, level: 0 };
 const serverState = createPlayerSyncState(1, start);
 const packet = encodePlayerSync(
@@ -592,3 +611,50 @@ function checkFreeMovement() {
 }
 checkFreeMovement();
 console.log("continuous sub-tile movement checks passed");
+
+// A mount flying 4 tiles a tick: the server's displacement glides there instead of snapping,
+// at 4 tiles a tick, on the rider's own client only.
+for (const tilesPerTick of [4, 2]) {
+    const state = createPlayerSyncState(1, start);
+    const ctx = new PlayerSyncContext();
+    ctx.setBase(3040, 3472);
+    ctx.setLocalIndex(1);
+    ctx.activate(1, start);
+    for (const empty of ctx.emptyIndices) ctx.flags[empty] = 1;
+    const view = { index: 1, ...start, appearance: Buffer.alloc(0), movementType: 2 };
+    const decode = (tick: number) => {
+        const data = encodePlayerSync(1, 3040, 3472, tick, [view], state).subarray(3);
+        const length = data.readUInt16BE(10);
+        return new PlayerUpdateDecoder().decode(data.subarray(12, 12 + length), ctx,
+            { packetSize: length, loopCycle: tick });
+    };
+    const ecs = new PlayerEcs();
+    const animations = new PlayerAnimController(ecs,
+        { load: () => ({ priority: 1, forcedPriority: 5 }) } as any, {} as any);
+    const movementSync = new PlayerMovementSync(ecs, animations);
+    movementSync.ignoresCollision = () => tilesPerTick > 2;
+    movementSync.runTilesPerTick = () => tilesPerTick;
+    const manager = new PlayerSyncManager({ ecs, movementSync, animController: animations });
+    const ecsIndex = ecs.allocatePlayer(1);
+    ecs.teleport(ecsIndex, start.x, start.y, 0);
+    movementSync.registerEntity({ serverId: 1, ecsIndex, tile: start,
+        level: 0, subX: fine(start.x), subY: fine(start.y) });
+    manager.handleFrame(decode(1));
+    view.x = start.x + 4;
+    manager.handleFrame(decode(2));
+    ecs.updateClient(1);
+    const x = ecs.getX(ecsIndex);
+    if (tilesPerTick === 4) {
+        assert.ok(x > fine(start.x) && x < fine(start.x + 4), `a mount glides its 4 tiles (x=${x})`);
+        // A run covers 2 tiles in 32 client cycles (20 ms each); 4 tiles a tick takes the same time.
+        // Once turned to face the way (the first tile, as a run's), it moves 16 units a client
+        // cycle, twice a run's 8: 4 tiles take 40 cycles of 20 ms where a run's 2 take as long.
+        ecs.updateClient(38);
+        assert.ok(ecs.getX(ecsIndex) < fine(start.x + 4));
+        ecs.updateClient(1);
+        assert.equal(ecs.getX(ecsIndex), fine(start.x + 4), "4 tiles in about a run's time for 2");
+    } else {
+        assert.equal(x, fine(start.x + 4), "without a mount, a 4-tile displacement still snaps");
+    }
+}
+console.log("fast mount glide checks passed");

@@ -2227,7 +2227,7 @@ export class PlayerRenderer {
                     r.actorRenderData[offset + 5] = 0;
                 }
                 r.actorRenderData[offset + 6] = packFadeAndFootprint(0, playerFootprint(playerEcs, i));
-                r.actorRenderData[offset + 7] = 0;
+                r.actorRenderData[offset + 7] = Math.round(r.osrsClient.clientPlugins.playerElevation(i)) & 0xffff;
                 r.actorRenderCount++;
             }
             indexInMap++;

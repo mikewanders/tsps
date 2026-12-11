@@ -93,6 +93,8 @@ export class WeaponInterfaceManager {
         player.getPacketSender().sendConfig(fightType.getParentId(), fightType.getChildId());
         // Covers unequip, bank equipment deposits, login and depleted thrown weapons.
         Autocasting.refreshIndicators(player);
+        // A plugin that puts its own panel in the combat tab puts it back over the weapon's.
+        require("../../../plugins/PluginManager").PluginManager.emitCustomEvent("combat:tab-assigned", { player });
     }
 
 }

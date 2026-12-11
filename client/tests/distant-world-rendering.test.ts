@@ -137,6 +137,8 @@ test("WebGPU cosmetic draws use ordinary NPC pipelines and zero interaction ids 
     assert.equal((state.opaque[0] as any).cosmetic, true);
     host.writer.count = 8192; host.packCosmeticNpc(state, map, actor);
     assert.equal(state.opaque.length, 1, 'cosmetics cannot evict real actor slots');
+    host.writer.count = 0; host.packCosmeticNpc(state, map, { ...actor, elevation: 1024 });
+    assert.equal(host.writer.data[7], 1024, 'a flying cosmetic (a ridden mount) carries its height above the ground');
 });
 
 test("WebGL cosmetic packing is independent of NPC indices and respects the actor texture capacity", () => {
