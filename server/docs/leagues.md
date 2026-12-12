@@ -1109,8 +1109,10 @@ Animal Wrangler's Hunter and cooking ones) do not.
   pottery, gems, glassblowing, spinning), and a 25% chance of the same product again, banked with
   its XP (`skills:produced`; only when the bank has room). "All at once" is up to 28 a cycle, the
   inventory's slots: ours. Molten glass, smelted at a furnace, is Crafting and not on either
-  list. Jugs of wine are made all at once too (kind `wine`). Guardians of the Rift's essence is not a Crafting loop
-  here, so the Wiki's exclusion holds.
+  list. Jugs of wine are made all at once too (kind `wine`). The pheasant costume (kind
+  `pheasant`) is not on the Wiki's list, so it is not batched, but the 25% extra product still
+  applies. Guardians of the Rift's essence is not a Crafting loop here, so the Wiki's exclusion
+  holds.
 - **Production Master** (Raging Echoes tier 5): the same list all at once, plus arrow shafts,
   headless arrows, arrows, bolts and gem-tipped bolts, and darts (10 times the usual a cycle,
   Wiki; darts and bolts by default fletch in one click, and that click makes 10 too), and amethyst
@@ -1598,6 +1600,7 @@ stock stayed 3, and the 10 general-store opens in the Leagues VI recordings show
 Only stock main characters sold still goes, down to the shop's own amount. Every league buy in
 the recordings (39 shops, 600+ buys) left the stock unchanged; the exceptions "most" implies are
 not recorded, so there are none.
+Trailblazer League (2) adds 2kg granite to Trader Stan's Trading Post at Port Khazard and Catherby (the Wiki's trivia; the amount, 5, is ours).
 
 ### Echo orbs (Leagues VI)
 
@@ -1933,8 +1936,8 @@ item rewards.
 starts with what live's holds at its first login (237/01098, in slot order): the Lumbridge kit
 (bronze axe, pickaxe, dagger and sword, tinderbox, small fishing net, shrimps, wooden shield,
 shortbow and 25 bronze arrows, 25 air, 15 mind, 6 water, 4 earth and 2 body runes, a bucket, a pot,
-bread) and a Dramen staff, nothing worn. Account gives it once, as the character joins: this world
-runs no Tutorial Island (world.json turns its plugin off), whose leaving is the only other kit. The
+bread) and a Dramen staff, nothing worn. Account gives it once, as the character joins: a league
+character does no Tutorial Island (its profile has the league's onboarding instead), whose leaving is the only other kit. The
 Wiki has the Leagues Tutor hand out the Dramen staff (with a spade, an impling jar and two strange
 devices); with no Leagues Tutor here, the staff comes with the kit, as the recording shows it held.
 The other leagues have no recorded kit, so none.
@@ -2078,17 +2081,26 @@ Hotfoot processes the remainder do not count as cooking. The receipt identifies 
 This follows [Hotfoot's automatic cooking](https://oldschool.runescape.wiki/w/Hotfoot_(Demonic_Pacts_League))
 and the existing product task contract; no retail capture of the 100-fish completion is claimed.
 
-A `chop-logs` task checks Woodcutting's actual tree tile, rather than the adjacent player's tile.
-This repairs boundary credit within existing places. The Tlati Rainforest place still consists
-of the Wiki hardwood location lines with their existing three-tile padding: it is not a verified
-outline of the whole rainforest, so the wider “any tree” report remains open. No broader polygon
-has been inferred from the [Tlati Rainforest map pin](https://oldschool.runescape.wiki/w/Tlati_Rainforest).
+A `chop-logs` task checks Woodcutting's actual tree tile. The Tlati task accepts any successful
+chop on the approximate surface peninsula, including normal trees outside the old hardwood
+groves. The bounds use the [Tlati Rainforest](https://oldschool.runescape.wiki/w/Tlati_Rainforest),
+[Tal Teklan](https://oldschool.runescape.wiki/w/Tal_Teklan) and
+[Kastori](https://oldschool.runescape.wiki/w/Kastori) map pins and nearby landmarks. The northern
+edge excludes [Auburn Valley](https://oldschool.runescape.wiki/w/Auburn_Valley). The southeastern
+edge stops in the channel north of [Aldarin](https://oldschool.runescape.wiki/w/Aldarin). Tests
+chop a tree on each side of the southern cut and check which one counts. The exact retail task
+boundary is unknown.
 
-`server/tests/league-task-deeds.test.cjs` covers real resolved hits/deaths, Fishing delivery with
-storage/profile/count controls, both sides of a Woodcutting tree boundary, and the real startup
-Ent task creating a flower followed by a native movement step and area processing. The latter
-credits the existing Ent trail task; no Ent timing or route change was needed. These are native
-producer checks, not a rendered-client or retail playthrough of all four reports.
+The Civitas pottery task credits a successfully fired piece at either oven in the east workshop
+(1764, 3094) or (1767, 3094). Both placements use rev 242 object 11601. The event identifies the
+oven tile, so the same object ID elsewhere does not award credit. Opening the menu and cracking a
+piece do not count.
+
+`server/tests/league-task-deeds.test.cjs` exercises the native producers. It also walks the Ent
+trail from the [#7455 report](https://github.com/RSPSApp/tsps/issues/7455), including running over
+the first flower as an intermediate step. The first flower awards the League task and the second
+activates the four-action Fletching perk. Each stepped-on flower plays its captured active
+animation and the completing flower also blooms. See [Vale Totems](../../docs/vale-totems.md#ent-trails).
 
 - **The catalog** is `data/league-tasks.json`, **generated** by `scripts/generate-league-tasks.ts`
   (`yarn generate:league-tasks [--from <dir>] [--save <dir>] [--check]`) from the Wiki's
@@ -2235,7 +2247,9 @@ producer checks, not a rendered-client or retail playthrough of all four reports
   shrine or statuette with Pray counts too, ours), within `distance` tiles of the player (Chebyshev, to the nearest
   tile of its footprint, same plane and instance), `outside { rects, z? }` (not in those boxes) and
   `inside { rects, z? }` (only in them: Leagues V's "Drink a beer in the Longhall", the Wiki's table pins
-  3077-3080, 3439-3443; the hall's walls, 3075-3082 x 3436-3445, from the server's wall clipping: ours). The Demonic Pacts tasks the generator could not
+  3077-3080, 3439-3443; the hall's walls, 3075-3082 x 3436-3445, from the server's wall clipping: ours). An equip trigger takes the
+  same conditions, checked as the worn set changes: Leagues IV's "Equip the Amulet of the eye under the
+  Portal" is `inside` 3340-3350 x 3290-3300, round the portal north of Al Kharid (the box is ours). The Demonic Pacts tasks the generator could not
   word-map are in the overlay (issue 6108). The distances are fitted to rsprox.net recording 1098
   (rev 237, Leagues VI), the only one that completes them; the Wiki gives none:
   - "Cry near a child" (Cry, slot 16): cried 2 tiles from a child at tick 14398, the task at 14399; distance 2.
@@ -2479,7 +2493,6 @@ producer checks, not a rendered-client or retail playthrough of all four reports
   is the object's south-west tile: a 3x3 object's far sides are three off, and a pin may be a tile off its
   object), or their whole map square for an area of its own:
   - `stonecutter-outpost-rocks`: Coal rocks and Mithril rocks at "Stonecutter Outpost".
-  - `tlati-rainforest-trees`: Teak and Mahogany trees in the "Tlati Rainforest".
   - `shayzien-yew-trees`: Yew trees in "Shayzien".
   - `forsaken-tower-magic-trees`: Magic trees at "The Forsaken Tower (location)".
   - `rellekka-sand-pit` and `sunset-coast-sand-pit`: the Sand pit page's two.
@@ -2491,8 +2504,6 @@ producer checks, not a rendered-client or retail playthrough of all four reports
   names as well as the ones its own triggers name; an overlay place with no `PLACE_DEFS` row fails the
   run. Mapped with them, in each league that has the task:
   - Mine some Coal from / 20 Mithril Ore in the Stonecutter Outpost;
-  - Chop a tree in the Tlati Rainforest (any logs, at a teak or mahogany: ours, the only Tlati trees
-    the Wiki locates);
   - Chop 15 Yew Logs in Shayzien, and a Magic log at the Forsaken Tower;
   - fill buckets of sand at Rellekka (20) and the Sunset Coast (`sand-pit:filled`);
   - Bank at Land's End;
@@ -2557,6 +2568,8 @@ producer checks, not a rendered-client or retail playthrough of all four reports
   hitpoints) - and completing it emits `tzhaar-ket-rak:challenge-completed` number 8.
 - **Awakened Whisperer** (overlay): the Whispered combat achievement; an awakener's orb at the Odd
   Figure now starts the awakened fight.
+- **Awakened Leviathan** (overlay): the Leviathan Sleeper combat achievement; an awakener's orb at his
+  handholds now starts the awakened fight.
 - **Awakened Duke Sucellus** (overlay): the Duke Sucellus Sleeper combat achievement; an awakener's orb at
   the asylum gate now starts the awakened fight.
 - **Bone statuette** (overlay): a blessed bone statuette found while stealing valuables.
